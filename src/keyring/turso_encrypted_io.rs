@@ -7,7 +7,8 @@
 //! — the Turso counterpart of [`encrypted_vfs`](crate::encrypted_vfs).
 //!
 //! Every file Turso opens (the database and its WAL) is stored with the same
-//! page layout as the encrypted VFS: `[ciphertext(4096) | nonce(12) | tag(16)]`.
+//! page layout as the encrypted VFS: `[ciphertext(4096) | nonce(24) | tag(16)]`,
+//! and the database starts with the same keyring header.
 
 use super::*;
 use ::turso::Builder;
@@ -18,22 +19,26 @@ use ::turso::core::{
     WallClockInstant, io_error,
 };
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::file_common::{self, derive_key_32, file_keyring, private_open_options};
-use super::page_cipher::{self, ActiveCipher};
+use super::file_common::{self, file_keyring, private_open_options};
+use super::page_cipher::{self, ActiveCipher, PageFile};
+use super::page_header::{HEADER_SIZE, open_or_create};
 use super::page_store::PageStore;
 use super::turso_common::TursoFile;
 
-pub use super::cipher::CipherAlgorithm;
+pub use super::cipher::PageCipher as CipherAlgorithm;
 
 /// Connection parameters for [`TursoEncryptedIoKeyring`].
 ///
 /// Accepted format:
 /// ```text
-/// password=mysecret salt=0okm9ijn8uhb7ygv [cipher=chacha20poly1305|aes256gcm]
+/// password=mysecret [cipher=xchacha20poly1305|aes256gcm]
 /// ```
+///
+/// The salt is generated and stored in the keyring file's header with the
+/// cipher and costs, so reopening needs only the password (or `key=`).
 pub type ConnectionParams = file_common::ConnectionParams<CipherAlgorithm>;
 
 type TursoResult<T> = std::result::Result<T, LimboError>;
@@ -42,6 +47,8 @@ type TursoResult<T> = std::result::Result<T, LimboError>;
 /// page it reads.
 struct EncryptedIo {
     cipher: Arc<ActiveCipher>,
+    /// The database file; only it starts with the keyring header.
+    db_path: PathBuf,
 }
 
 impl IO for EncryptedIo {
@@ -59,8 +66,16 @@ impl IO for EncryptedIo {
                 .truncate(false);
         }
         let file = opts.open(path).map_err(|e| io_error(e, "open"))?;
+        let layout = if Path::new(path) == self.db_path {
+            PageFile::main(HEADER_SIZE)
+        } else if path.ends_with("-wal") {
+            PageFile::JOURNAL
+        } else {
+            PageFile::TEMP
+        };
         Ok(Arc::new(EncryptedFile {
             file: Mutex::new(file),
+            layout,
             cipher: Arc::clone(&self.cipher),
         }))
     }
@@ -82,6 +97,7 @@ impl Clock for EncryptedIo {
 
 struct EncryptedFile {
     file: Mutex<File>,
+    layout: PageFile,
     cipher: Arc<ActiveCipher>,
 }
 
@@ -113,14 +129,14 @@ impl TursoFileIo for EncryptedFile {
 
     fn pread(&self, pos: u64, c: Completion) -> TursoResult<Completion> {
         let mut file = self.file()?;
-        let available = page_cipher::logical_size(&*file)
+        let available = page_cipher::logical_size(&*file, self.layout)
             .map_err(|e| io_error(e, "pread"))?
             .saturating_sub(pos);
         let read = {
             let buf = c.as_read().buf().as_mut_slice();
             let n = buf.len().min(to_usize(available)?);
             self.cipher
-                .read_at(&mut *file, to_usize(pos)?, &mut buf[..n])
+                .read_at(&mut *file, self.layout, to_usize(pos)?, &mut buf[..n])
                 .map_err(|e| io_error(e, "pread"))?
         };
         c.complete(to_i32(read)?);
@@ -130,7 +146,12 @@ impl TursoFileIo for EncryptedFile {
     fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> TursoResult<Completion> {
         let written = self
             .cipher
-            .write_at(&mut *self.file()?, to_usize(pos)?, buffer.as_slice())
+            .write_at(
+                &mut *self.file()?,
+                self.layout,
+                to_usize(pos)?,
+                buffer.as_slice(),
+            )
             .map_err(|e| io_error(e, "pwrite"))?;
         c.complete(to_i32(written)?);
         Ok(c)
@@ -143,11 +164,11 @@ impl TursoFileIo for EncryptedFile {
     }
 
     fn size(&self) -> TursoResult<u64> {
-        page_cipher::logical_size(&*self.file()?).map_err(|e| io_error(e, "size"))
+        page_cipher::logical_size(&*self.file()?, self.layout).map_err(|e| io_error(e, "size"))
     }
 
     fn truncate(&self, len: u64, c: Completion) -> TursoResult<Completion> {
-        page_cipher::truncate(&mut *self.file()?, to_usize(len)?)
+        page_cipher::truncate(&mut *self.file()?, self.layout, to_usize(len)?)
             .map_err(|e| io_error(e, "truncate"))?;
         c.complete(0);
         Ok(c)
@@ -155,7 +176,7 @@ impl TursoFileIo for EncryptedFile {
 }
 
 /// A keyring stored in a Turso database whose pages are encrypted by
-/// cryptex's own ChaCha20-Poly1305 / AES-256-GCM IO layer rather than Turso's
+/// cryptex's own XChaCha20-Poly1305 / AES-256-GCM IO layer rather than Turso's
 /// built-in encryption. The default file is `~/.cryptex/keyring-turso.db3`.
 pub struct TursoEncryptedIoKeyring {
     file: TursoFile,
@@ -167,7 +188,7 @@ impl TursoEncryptedIoKeyring {
     /// Open (or create) the keyring in `path` (default `~/.cryptex`).
     pub fn with_params(connection: &ConnectionParams, path: Option<PathBuf>) -> Result<Self> {
         Ok(Self {
-            file: TursoFile::open(path, builder(connection)?)?,
+            file: TursoFile::open(path, builder(connection))?,
         })
     }
 
@@ -178,19 +199,22 @@ impl TursoEncryptedIoKeyring {
     /// with the old parameters.
     pub fn rekey(self, new_params: &ConnectionParams) -> Result<Self> {
         Ok(Self {
-            file: self.file.rekey(builder(new_params)?)?,
+            file: self.file.rekey(builder(new_params))?,
         })
     }
 }
 
-/// A closure building a Turso [`Builder`] that routes all file I/O through
-/// an [`EncryptedIo`] keyed from `params`.
-fn builder(params: &ConnectionParams) -> Result<impl Fn(&str) -> Builder> {
-    let key = derive_key_32(params)?;
-    let io: Arc<dyn IO> = Arc::new(EncryptedIo {
-        cipher: Arc::new(ActiveCipher::from_key(params.cipher, &key)),
-    });
-    Ok(move |path: &str| Builder::new_local(path).with_io_impl(Arc::clone(&io)))
+/// A closure building a Turso [`Builder`] for a database path, routing all
+/// file I/O through an [`EncryptedIo`]. The key comes from the header at the
+/// start of that database, written first if the file is new.
+fn builder(params: &ConnectionParams) -> impl Fn(&str) -> Result<Builder> + '_ {
+    move |path: &str| {
+        let io: Arc<dyn IO> = Arc::new(EncryptedIo {
+            cipher: Arc::new(open_or_create(Path::new(path), params)?),
+            db_path: PathBuf::from(path),
+        });
+        Ok(Builder::new_local(path).with_io_impl(io))
+    }
 }
 
 #[cfg(test)]
@@ -208,7 +232,8 @@ mod tests {
     #[test]
     fn works_with_both_ciphers() {
         for (name, cipher) in [
-            ("chacha20poly1305", CipherAlgorithm::ChaCha20Poly1305),
+            #[cfg(not(feature = "fips"))]
+            ("xchacha20poly1305", CipherAlgorithm::XChaCha20Poly1305),
             ("aes256gcm", CipherAlgorithm::Aes256Gcm),
         ] {
             let dir = TestDir::new(&format!(".test-turso-io-works-{name}"));
@@ -246,6 +271,24 @@ mod tests {
                 assert!(!raw.windows(13).any(|w| w == b"SQLite format"));
             }
         }
+    }
+
+    #[test]
+    fn database_starts_with_header_and_reopens_with_password_only() {
+        let dir = TestDir::new(".test-turso-io-header");
+        {
+            let created = params("password=header_test cipher=aes256gcm");
+            let mut kr = TursoEncryptedIoKeyring::with_params(&created, dir.keyring_dir()).unwrap();
+            kr.set_secret("k", b"v").unwrap();
+        }
+        let raw = fs::read(dir.join(super::super::turso_common::KEYRING_FILE)).unwrap();
+        assert_eq!(&raw[..8], b"CRYPTEXP");
+        let mut kr = TursoEncryptedIoKeyring::with_params(
+            &params("password=header_test"),
+            dir.keyring_dir(),
+        )
+        .unwrap();
+        assert_eq!(kr.get_secret("k").unwrap().0, b"v");
     }
 
     #[test]

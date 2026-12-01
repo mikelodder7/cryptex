@@ -219,12 +219,12 @@ impl TursoFile {
     /// Open (or create) the keyring in `path`, using `builder` to configure Turso.
     pub(crate) fn open<B>(path: Option<PathBuf>, builder: B) -> Result<Self>
     where
-        B: Fn(&str) -> Builder,
+        B: Fn(&str) -> Result<Builder>,
     {
         let db_path = get_keyring_file(path, KEYRING_FILE)?;
         let lock = acquire_single_opener_lock(&db_path)?;
         create_private_file(&db_path)?;
-        let store = TursoStore::open(builder(path_str(&db_path)?))?;
+        let store = TursoStore::open(builder(path_str(&db_path)?)?)?;
         Ok(Self {
             store,
             storage: Storage::File {
@@ -280,7 +280,7 @@ impl TursoFile {
     /// the caller, who owns the storage.
     pub(crate) fn rekey<B>(self, builder: B) -> Result<Self>
     where
-        B: Fn(&str) -> Builder,
+        B: Fn(&str) -> Result<Builder>,
     {
         let Storage::File { db_path, _lock } = self.storage else {
             return Err(KeyRingError::GeneralError {
@@ -293,10 +293,12 @@ impl TursoFile {
         remove_db_files(&tmp_path)?;
         create_private_file(&tmp_path)?;
 
-        let copied = TursoStore::open(builder(path_str(&tmp_path)?)).and_then(|tmp| {
-            self.store.copy_into(&tmp)?;
-            tmp.checkpoint()
-        });
+        let copied = builder(path_str(&tmp_path)?)
+            .and_then(TursoStore::open)
+            .and_then(|tmp| {
+                self.store.copy_into(&tmp)?;
+                tmp.checkpoint()
+            });
         if let Err(e) = copied {
             remove_db_files(&tmp_path)?;
             return Err(e);
@@ -310,7 +312,7 @@ impl TursoFile {
             msg: format!("unable to replace keyring file: {}", e),
         })?;
 
-        let store = TursoStore::open(builder(path_str(&db_path)?))?;
+        let store = TursoStore::open(builder(path_str(&db_path)?)?)?;
         Ok(Self {
             store,
             storage: Storage::File { db_path, _lock },

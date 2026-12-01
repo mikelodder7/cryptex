@@ -4,7 +4,7 @@
 */
 use super::*;
 use rusqlite::{Connection, OpenFlags};
-use sqlite_plugin::flags::{AccessFlags, LockLevel, OpenOpts};
+use sqlite_plugin::flags::{AccessFlags, LockLevel, OpenKind, OpenOpts};
 use sqlite_plugin::vfs::{RegisterOpts, Vfs, VfsHandle, VfsResult, register_static};
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -14,20 +14,24 @@ use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroizing;
 
 use super::file_common::{
-    acquire_single_opener_lock, derive_key_32, file_keyring, get_keyring_file, private_open_options,
+    acquire_single_opener_lock, file_keyring, get_keyring_file, private_open_options,
 };
-use super::page_cipher::{ActiveCipher, LOGICAL_PAGE_SIZE, logical_size, truncate};
+use super::page_cipher::{ActiveCipher, LOGICAL_PAGE_SIZE, PageFile, logical_size, truncate};
+use super::page_header::{HEADER_SIZE, open_or_create};
 use super::sqlite_common::{KEYRING_FILE, init_schema, lock_connection};
 use crate::error::KeyRingError;
 
-pub use super::cipher::CipherAlgorithm;
+pub use super::cipher::PageCipher as CipherAlgorithm;
 
 /// Connection parameters for [`EncryptedVfsKeyring`].
 ///
 /// Accepted format:
 /// ```text
-/// password=mysecret salt=0okm9ijn8uhb7ygv [cipher=chacha20poly1305|aes256gcm]
+/// password=mysecret [cipher=xchacha20poly1305|aes256gcm]
 /// ```
+///
+/// The salt is generated and stored in the keyring file's header with the
+/// cipher and costs, so reopening needs only the password (or `key=`).
 pub type ConnectionParams = file_common::ConnectionParams<CipherAlgorithm>;
 
 static VFS_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -64,6 +68,7 @@ fn vfs_poisoned() -> KeyRingError {
 
 pub(crate) struct EncryptedHandle {
     file: File,
+    layout: PageFile,
     delete_on_close: bool,
     path: PathBuf,
 }
@@ -115,6 +120,7 @@ impl Vfs for EncryptedVfs {
 
         Ok(EncryptedHandle {
             file,
+            layout: layout(opts.kind()),
             delete_on_close: opts.delete_on_close(),
             path,
         })
@@ -136,13 +142,13 @@ impl Vfs for EncryptedVfs {
     }
 
     fn file_size(&self, handle: &mut Self::Handle) -> VfsResult<usize> {
-        logical_size(&handle.file)
+        logical_size(&handle.file, handle.layout)
             .map(|n| n as usize)
             .map_err(|_| sqlite_plugin::vars::SQLITE_IOERR_FSTAT)
     }
 
     fn truncate(&self, handle: &mut Self::Handle, logical_size: usize) -> VfsResult<()> {
-        truncate(&mut handle.file, logical_size)
+        truncate(&mut handle.file, handle.layout, logical_size)
             .map_err(|_| sqlite_plugin::vars::SQLITE_IOERR_TRUNCATE)
     }
 
@@ -150,7 +156,7 @@ impl Vfs for EncryptedVfs {
         self.cipher
             .read()
             .map_err(|_| sqlite_plugin::vars::SQLITE_IOERR_READ)?
-            .read_at(&mut handle.file, offset, data)
+            .read_at(&mut handle.file, handle.layout, offset, data)
             .map_err(|_| sqlite_plugin::vars::SQLITE_IOERR_READ)
     }
 
@@ -158,7 +164,7 @@ impl Vfs for EncryptedVfs {
         self.cipher
             .read()
             .map_err(|_| sqlite_plugin::vars::SQLITE_IOERR_WRITE)?
-            .write_at(&mut handle.file, offset, data)
+            .write_at(&mut handle.file, handle.layout, offset, data)
             .map_err(|_| sqlite_plugin::vars::SQLITE_IOERR_WRITE)
     }
 
@@ -179,6 +185,20 @@ impl Vfs for EncryptedVfs {
 
     fn check_reserved_lock(&self, _handle: &mut Self::Handle) -> VfsResult<bool> {
         Ok(false)
+    }
+}
+
+/// The page layout for a file SQLite opens: only the database itself starts
+/// with the keyring header.
+fn layout(kind: OpenKind) -> PageFile {
+    match kind {
+        OpenKind::MainDb => PageFile::main(HEADER_SIZE),
+        OpenKind::MainJournal | OpenKind::Wal | OpenKind::SubJournal | OpenKind::SuperJournal => {
+            PageFile::JOURNAL
+        }
+        OpenKind::TempDb | OpenKind::TempJournal | OpenKind::TransientDb | OpenKind::Unknown => {
+            PageFile::TEMP
+        }
     }
 }
 
@@ -228,14 +248,13 @@ file_keyring!(EncryptedVfsKeyring, conn);
 impl EncryptedVfsKeyring {
     /// Open (or create) the keyring in `path` (default `~/.cryptex`).
     pub fn with_params(connection: &ConnectionParams, path: Option<PathBuf>) -> Result<Self> {
-        let key = derive_key_32(connection)?;
-        let vfs = EncryptedVfs::new(ActiveCipher::from_key(connection.cipher, &key));
-        let vfs_name = register_encrypted_vfs(vfs.clone())?;
         let db_path = get_keyring_file(path, KEYRING_FILE)?;
 
         // Fail fast if another opener already holds the keyring, before touching
         // the database. The encrypted VFS does no SQLite-level locking.
         let lock = acquire_single_opener_lock(&db_path)?;
+        let vfs = EncryptedVfs::new(open_or_create(&db_path, connection)?);
+        let vfs_name = register_encrypted_vfs(vfs.clone())?;
         let conn = open_connection(&db_path, &vfs_name)?;
 
         Ok(Self {
@@ -255,13 +274,17 @@ impl EncryptedVfsKeyring {
     /// usable afterwards. The connection lock is held throughout, so no other
     /// thread can write while pages are being copied.
     pub fn rekey(&self, new_params: &ConnectionParams) -> Result<()> {
-        let new_key = derive_key_32(new_params)?;
-        let new_cipher = ActiveCipher::from_key(new_params.cipher, &new_key);
-
         let mut conn = lock_connection(&self.conn)?;
         let page_count: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
 
+        // The temp file gets its own header: a fresh salt and file id, and
+        // the new cipher and costs.
         let tmp_path = self.db_path.with_extension("cryptex-rekey-tmp");
+        match fs::remove_file(&tmp_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let new_cipher = open_or_create(&tmp_path, new_params)?;
         if let Err(e) = self.reencrypt_into(&tmp_path, &new_cipher, page_count as usize) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
@@ -294,17 +317,15 @@ impl EncryptedVfsKeyring {
         new_cipher: &ActiveCipher,
         page_count: usize,
     ) -> Result<()> {
+        let main = PageFile::main(HEADER_SIZE);
         let mut src = File::open(&self.db_path)?;
-        let mut dst = private_open_options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(dst_path)?;
+        // `dst_path` already holds its header, so it is not truncated.
+        let mut dst = private_open_options().write(true).open(dst_path)?;
         let cipher = self.vfs.cipher.read().map_err(|_| vfs_poisoned())?;
         let mut page = Zeroizing::new([0u8; LOGICAL_PAGE_SIZE]);
         for offset in (0..page_count).map(|n| n * LOGICAL_PAGE_SIZE) {
-            cipher.read_at(&mut src, offset, &mut *page)?;
-            new_cipher.write_at(&mut dst, offset, &*page)?;
+            cipher.read_at(&mut src, main, offset, &mut *page)?;
+            new_cipher.write_at(&mut dst, main, offset, &*page)?;
         }
         dst.sync_all()?;
         Ok(())
@@ -328,6 +349,7 @@ impl Drop for EncryptedVfsKeyring {
         let _ = self.vfs.rotate(ActiveCipher::from_key(
             CipherAlgorithm::default(),
             &[0u8; 32],
+            [0u8; 32],
         ));
     }
 }
@@ -399,7 +421,14 @@ mod tests {
         let reads_file = |vfs: &EncryptedVfs| {
             let mut file = File::open(&db_path).unwrap();
             let cipher = vfs.cipher.read().unwrap();
-            cipher.read_at(&mut file, 0, &mut [0u8; 16]).is_ok()
+            cipher
+                .read_at(
+                    &mut file,
+                    super::PageFile::main(super::HEADER_SIZE),
+                    0,
+                    &mut [0u8; 16],
+                )
+                .is_ok()
         };
         assert!(reads_file(&vfs));
 
@@ -411,6 +440,59 @@ mod tests {
 
         let mut kr = EncryptedVfsKeyring::with_params(&p, dir.keyring_dir()).unwrap();
         assert_eq!(kr.get_secret("k").unwrap().0, b"v");
+    }
+
+    #[test]
+    fn header_decides_cipher_and_salt_on_reopen() {
+        let dir = TestDir::new(".test-evfs-header");
+        let created = params("password=header_test cipher=aes256gcm");
+        {
+            let mut kr = EncryptedVfsKeyring::with_params(&created, dir.keyring_dir()).unwrap();
+            kr.set_secret("k", b"header-secret").unwrap();
+        }
+
+        let raw = std::fs::read(dir.join(super::KEYRING_FILE)).unwrap();
+        assert_eq!(&raw[..8], b"CRYPTEXP");
+        assert!(!raw.windows(13).any(|w| w == b"header-secret"));
+        assert!(!raw.windows(13).any(|w| w == b"SQLite format"));
+
+        // Only the password is needed: the stored header supplies the
+        // cipher, salt and costs, whatever the connection string says.
+        let mut kr =
+            EncryptedVfsKeyring::with_params(&params("password=header_test"), dir.keyring_dir())
+                .unwrap();
+        assert_eq!(kr.get_secret("k").unwrap().0, b"header-secret");
+    }
+
+    #[test]
+    fn edited_header_breaks_the_keyring() {
+        let dir = TestDir::new(".test-evfs-header-edit");
+        let p = params("password=edit_test");
+        {
+            let mut kr = EncryptedVfsKeyring::with_params(&p, dir.keyring_dir()).unwrap();
+            kr.set_secret("k", b"v").unwrap();
+        }
+        let path = dir.join(super::KEYRING_FILE);
+        let mut raw = std::fs::read(&path).unwrap();
+        // Flip a bit in the stored file id.
+        raw[60] ^= 1;
+        std::fs::write(&path, raw).unwrap();
+        assert!(EncryptedVfsKeyring::with_params(&p, dir.keyring_dir()).is_err());
+    }
+
+    #[test]
+    fn raw_key_keyring_round_trips() {
+        let dir = TestDir::new(".test-evfs-raw-key");
+        let p = params(&format!("key={}", "5a".repeat(32)));
+        {
+            let mut kr = EncryptedVfsKeyring::with_params(&p, dir.keyring_dir()).unwrap();
+            kr.set_secret("k", b"v").unwrap();
+        }
+        let mut kr = EncryptedVfsKeyring::with_params(&p, dir.keyring_dir()).unwrap();
+        assert_eq!(kr.get_secret("k").unwrap().0, b"v");
+        drop(kr);
+        let pw = params("password=not_the_key");
+        assert!(EncryptedVfsKeyring::with_params(&pw, dir.keyring_dir()).is_err());
     }
 
     #[test]

@@ -80,7 +80,7 @@ mod tests {
     fn works() {
         {
             let file = get_keyring_file(None, KEYRING_FILE).unwrap();
-            let _ = fs::remove_dir_all(file);
+            let _ = fs::remove_file(file);
         }
         {
             let res_keyring =
@@ -115,7 +115,7 @@ mod tests {
         }
         {
             let file = get_keyring_file(None, KEYRING_FILE).unwrap();
-            let _ = fs::remove_dir_all(file);
+            let _ = fs::remove_file(file);
         }
     }
 

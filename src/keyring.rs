@@ -36,6 +36,8 @@ pub mod memory;
 pub mod opfs;
 #[cfg(any(feature = "encrypted-vfs", feature = "turso-encrypted-io"))]
 mod page_cipher;
+#[cfg(any(feature = "encrypted-vfs", feature = "turso-encrypted-io"))]
+mod page_header;
 #[cfg(any(
     feature = "encrypted-vfs",
     feature = "turso",
@@ -288,6 +290,19 @@ pub const fn default_parallel() -> u32 {
 ))]
 pub const fn default_parallel() -> u32 {
     argon2::Params::DEFAULT_P_COST
+}
+
+/// Default PBKDF2-HMAC-SHA256 iteration count for `fips` builds, and the
+/// lowest count a new key may use (OWASP's 2023 guidance).
+#[cfg(all(not(test), feature = "fips"))]
+pub const fn default_iterations() -> u32 {
+    600_000
+}
+
+/// Default PBKDF2-HMAC-SHA256 iteration count for `fips` build tests.
+#[cfg(all(test, feature = "fips"))]
+pub const fn default_iterations() -> u32 {
+    1_000
 }
 
 /// A trait for all key rings

@@ -3,9 +3,11 @@
     SPDX-License-Identifier: Apache-2.0
 */
 //! Pieces shared by every file-backed keyring: connection-string parsing,
-//! Argon2id key derivation, and keyring file/directory helpers.
+//! password key derivation (Argon2id, or PBKDF2-HMAC-SHA256 in `fips`
+//! builds), and keyring file/directory helpers.
 
 use super::*;
+#[cfg(not(feature = "fips"))]
 use argon2::{Algorithm, Argon2, Params as Argon2Params, Version};
 
 use crate::error::KeyRingError;
@@ -216,6 +218,10 @@ pub struct ConnectionParams<C: CipherParam = NoCipher> {
     pub threads: u32,
     /// The parallel requirement
     pub parallel: u32,
+    /// The PBKDF2-HMAC-SHA256 iteration count, used instead of Argon2 in
+    /// `fips` builds
+    #[cfg(feature = "fips")]
+    pub iterations: u32,
     /// The cipher used to encrypt the keyring, if the keyring supports a choice
     pub cipher: C,
 }
@@ -229,6 +235,8 @@ impl<C: CipherParam> Default for ConnectionParams<C> {
             memory: default_memory_cost(),
             threads: default_threads(),
             parallel: default_parallel(),
+            #[cfg(feature = "fips")]
+            iterations: default_iterations(),
             cipher: C::default(),
         }
     }
@@ -261,6 +269,7 @@ impl<C: CipherParam> ConnectionParams<C> {
             "password" => self.password = value.as_bytes().to_vec(),
             "salt" => self.salt = value.as_bytes().to_vec(),
             "cipher" => self.cipher = C::parse(value)?,
+            #[cfg(not(feature = "fips"))]
             "memory" => {
                 self.memory = parse_cost(
                     "memory",
@@ -269,6 +278,7 @@ impl<C: CipherParam> ConnectionParams<C> {
                     Argon2Params::MAX_M_COST,
                 )?
             }
+            #[cfg(not(feature = "fips"))]
             "threads" => {
                 self.threads = parse_cost(
                     "threads",
@@ -277,6 +287,7 @@ impl<C: CipherParam> ConnectionParams<C> {
                     Argon2Params::MAX_T_COST,
                 )?
             }
+            #[cfg(not(feature = "fips"))]
             "parallel" => {
                 self.parallel = parse_cost(
                     "parallel",
@@ -284,6 +295,11 @@ impl<C: CipherParam> ConnectionParams<C> {
                     Argon2Params::DEFAULT_P_COST,
                     Argon2Params::MAX_P_COST,
                 )?
+            }
+            #[cfg(feature = "fips")]
+            "iterations" => {
+                self.iterations =
+                    parse_cost("iterations", value, default_iterations(), MAX_ITERATIONS)?
             }
             _ => {
                 return Err(KeyRingError::GeneralError {
@@ -331,6 +347,62 @@ impl<C: CipherParam> ConnectionParams<C> {
     }
 }
 
+#[cfg(any(
+    feature = "memory",
+    feature = "encrypted-vfs",
+    feature = "turso-encrypted-io"
+))]
+impl<C: CipherParam> ConnectionParams<C> {
+    /// The password KDF's costs as a stored header records them: Argon2
+    /// memory, time and parallelism, or the PBKDF2 iteration count and two
+    /// zeros in `fips` builds.
+    pub(crate) fn kdf_costs(&self) -> [u32; 3] {
+        #[cfg(not(feature = "fips"))]
+        return [self.memory, self.threads, self.parallel];
+        #[cfg(feature = "fips")]
+        return [self.iterations, 0, 0];
+    }
+
+    /// Set the costs read back from a stored header.
+    pub(crate) fn set_kdf_costs(&mut self, costs: [u32; 3]) {
+        #[cfg(not(feature = "fips"))]
+        {
+            [self.memory, self.threads, self.parallel] = costs;
+        }
+        #[cfg(feature = "fips")]
+        {
+            self.iterations = costs[0];
+        }
+    }
+}
+
+/// Refuse stored costs no honest keyring would use.
+///
+/// A stored header is read before anything is authenticated, so a crafted
+/// file must not be able to demand terabytes of memory or billions of
+/// rounds before its contents fail to decrypt.
+#[cfg(any(
+    feature = "memory",
+    feature = "encrypted-vfs",
+    feature = "turso-encrypted-io"
+))]
+pub(crate) fn check_stored_kdf_costs(costs: [u32; 3]) -> Result<()> {
+    #[cfg(not(feature = "fips"))]
+    let reasonable = {
+        let [memory, threads, parallel] = costs;
+        memory <= 1024 * 1024 && threads <= 64 && parallel <= 64
+    };
+    #[cfg(feature = "fips")]
+    let reasonable = costs[0] <= MAX_ITERATIONS;
+    if reasonable {
+        Ok(())
+    } else {
+        Err(KeyRingError::GeneralError {
+            msg: "the stored key derivation costs are unreasonable".to_string(),
+        })
+    }
+}
+
 /// Parse an Argon2 cost and check it lies in `[min, max)`.
 fn parse_cost(name: &str, value: &str, min: u32, max: u32) -> Result<u32> {
     let cost = value
@@ -359,6 +431,48 @@ pub(crate) fn derive_key<C: CipherParam>(
     if !params.key.is_empty() {
         return Ok(Zeroizing::new(params.key.to_vec()));
     }
+    password_key(params)
+}
+
+/// Highest PBKDF2 iteration count a connection string or stored header may
+/// ask for; well past any sensible setting, low enough to bound the work.
+#[cfg(feature = "fips")]
+pub(crate) const MAX_ITERATIONS: u32 = 100_000_000;
+
+/// The shortest salt PBKDF2 accepts: NIST SP 800-132 requires 128 bits.
+#[cfg(feature = "fips")]
+const MIN_SALT_LEN: usize = 16;
+
+/// PBKDF2-HMAC-SHA256 over password + salt.
+#[cfg(feature = "fips")]
+fn password_key<C: CipherParam>(params: &ConnectionParams<C>) -> Result<Zeroizing<Vec<u8>>> {
+    if params.salt.len() < MIN_SALT_LEN {
+        return Err(KeyRingError::GeneralError {
+            msg: format!("salt must be at least {} bytes", MIN_SALT_LEN),
+        });
+    }
+    if !(default_iterations()..=MAX_ITERATIONS).contains(&params.iterations) {
+        return Err(KeyRingError::GeneralError {
+            msg: format!(
+                "iterations must be between {} and {}",
+                default_iterations(),
+                MAX_ITERATIONS
+            ),
+        });
+    }
+    let mut okm = Zeroizing::new(vec![0u8; 32]);
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+        &params.password,
+        &params.salt,
+        params.iterations,
+        &mut okm,
+    );
+    Ok(okm)
+}
+
+/// Argon2id over password + salt.
+#[cfg(not(feature = "fips"))]
+fn password_key<C: CipherParam>(params: &ConnectionParams<C>) -> Result<Zeroizing<Vec<u8>>> {
     let argon2_params = Argon2Params::new(
         params.memory,
         params.threads,
@@ -862,6 +976,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::{ConnectionParams, NoCipher, derive_key};
 
+    #[cfg(not(feature = "fips"))]
     #[test]
     fn parses_all_fields() {
         let p: ConnectionParams = "password=pw salt='a b' memory=32768 threads=3 parallel=2"
@@ -871,6 +986,24 @@ mod tests {
         assert_eq!(p.salt, b"a b");
         assert_eq!((p.memory, p.threads, p.parallel), (32768, 3, 2));
         assert_eq!(p.cipher, NoCipher);
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn fips_parses_iterations_and_refuses_argon2_costs() {
+        let p: ConnectionParams = "password=pw salt='a b' iterations=700000".parse().unwrap();
+        assert_eq!(p.iterations, 700_000);
+        assert_eq!(p.cipher, NoCipher);
+        for s in ["memory=32768", "threads=3", "parallel=2", "iterations=1"] {
+            assert!(s.parse::<ConnectionParams>().is_err(), "accepted: {s}");
+        }
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn fips_refuses_short_salts() {
+        let p: ConnectionParams = "password=pw salt=fifteen-bytes!!".parse().unwrap();
+        assert!(derive_key(&p).is_err());
     }
 
     #[test]
@@ -904,9 +1037,9 @@ mod tests {
 
     #[test]
     fn password_derivation_is_deterministic() {
-        let a: ConnectionParams = "password=pw salt=saltsaltsalt".parse().unwrap();
-        let b: ConnectionParams = "password=pw salt=saltsaltsalt".parse().unwrap();
-        let c: ConnectionParams = "password=pw2 salt=saltsaltsalt".parse().unwrap();
+        let a: ConnectionParams = "password=pw salt=saltsaltsaltsalt".parse().unwrap();
+        let b: ConnectionParams = "password=pw salt=saltsaltsaltsalt".parse().unwrap();
+        let c: ConnectionParams = "password=pw2 salt=saltsaltsaltsalt".parse().unwrap();
         let ka = derive_key(&a).unwrap();
         assert_eq!(ka.len(), 32);
         assert_eq!(ka, derive_key(&b).unwrap());

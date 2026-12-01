@@ -28,7 +28,7 @@
 //! ```
 
 use super::cipher::CipherAlgorithm;
-use super::file_common::{self, derive_key_32};
+use super::file_common::{self, check_stored_kdf_costs, derive_key_32};
 use super::*;
 use crate::error::KeyRingError;
 use aes_gcm::aead::{Aead, KeyInit};
@@ -55,25 +55,25 @@ const BLOB_VERSION: u8 = 1;
 const HEADER_LEN: usize = 8 + 1 + 1 + 1 + 4 + 4 + 4 + 4;
 const NONCE_SIZE: usize = 12;
 
-/// Highest Argon2 costs an imported blob may ask for.
-///
-/// The costs sit in an unauthenticated header, so they are checked before
-/// Argon2 runs: a crafted sixteen-byte blob would otherwise ask for terabytes
-/// and minutes of work before the AEAD notices it is not authentic.
-const MAX_IMPORT_MEMORY_KIB: u32 = 1024 * 1024;
-const MAX_IMPORT_THREADS: u32 = 64;
-const MAX_IMPORT_PARALLEL: u32 = 64;
-
 /// How the blob's key was produced.
 mod kind {
     /// Argon2id over password + salt.
-    pub(super) const PASSWORD: u8 = 1;
+    pub(super) const ARGON2ID: u8 = 1;
     /// A caller-supplied 32-byte key.
     pub(super) const RAW_KEY: u8 = 2;
+    /// PBKDF2-HMAC-SHA256 over password + salt (`fips` builds).
+    pub(super) const PBKDF2_SHA256: u8 = 3;
+
+    /// The password KDF this build creates and accepts.
+    #[cfg(not(feature = "fips"))]
+    pub(super) const PASSWORD: u8 = ARGON2ID;
+    #[cfg(feature = "fips")]
+    pub(super) const PASSWORD: u8 = PBKDF2_SHA256;
 }
 
 fn seal_cipher(cipher: CipherAlgorithm) -> u8 {
     match cipher {
+        #[cfg(not(feature = "fips"))]
         CipherAlgorithm::ChaCha20Poly1305 => 1,
         CipherAlgorithm::Aes256Gcm => 2,
     }
@@ -81,6 +81,7 @@ fn seal_cipher(cipher: CipherAlgorithm) -> u8 {
 
 fn open_cipher(tag: u8) -> Result<CipherAlgorithm> {
     match tag {
+        #[cfg(not(feature = "fips"))]
         1 => Ok(CipherAlgorithm::ChaCha20Poly1305),
         2 => Ok(CipherAlgorithm::Aes256Gcm),
         other => Err(KeyRingError::GeneralError {
@@ -98,6 +99,7 @@ fn invalid_blob() -> KeyRingError {
 
 /// Authenticated encryption over a whole buffer, for either supported cipher.
 enum Sealer {
+    #[cfg(not(feature = "fips"))]
     ChaCha(Box<chacha20poly1305::ChaCha20Poly1305>),
     Aes(Box<aes_gcm::Aes256Gcm>),
 }
@@ -105,12 +107,11 @@ enum Sealer {
 impl Sealer {
     fn new(cipher: CipherAlgorithm, key: &[u8; 32]) -> Self {
         match cipher {
+            #[cfg(not(feature = "fips"))]
             CipherAlgorithm::ChaCha20Poly1305 => Self::ChaCha(Box::new(
-                chacha20poly1305::ChaCha20Poly1305::new_from_slice(key).expect("32-byte key"),
+                chacha20poly1305::ChaCha20Poly1305::new(key.into()),
             )),
-            CipherAlgorithm::Aes256Gcm => Self::Aes(Box::new(
-                aes_gcm::Aes256Gcm::new_from_slice(key).expect("32-byte key"),
-            )),
+            CipherAlgorithm::Aes256Gcm => Self::Aes(Box::new(aes_gcm::Aes256Gcm::new(key.into()))),
         }
     }
 
@@ -125,6 +126,7 @@ impl Sealer {
             aad,
         };
         match self {
+            #[cfg(not(feature = "fips"))]
             Self::ChaCha(c) => c.encrypt(&nonce, payload).ok(),
             Self::Aes(c) => c.encrypt(&nonce, payload).ok(),
         }
@@ -137,6 +139,7 @@ impl Sealer {
             aad,
         };
         match self {
+            #[cfg(not(feature = "fips"))]
             Self::ChaCha(c) => c.decrypt(&nonce, payload).ok(),
             Self::Aes(c) => c.decrypt(&nonce, payload).ok(),
         }
@@ -206,9 +209,7 @@ fn decode_secrets(data: &[u8]) -> Option<BTreeMap<String, Zeroizing<Vec<u8>>>> {
 struct Header<'a> {
     kind: u8,
     cipher: CipherAlgorithm,
-    memory: u32,
-    threads: u32,
-    parallel: u32,
+    costs: [u32; 3],
     salt: &'a [u8],
 }
 
@@ -222,9 +223,8 @@ pub struct MemoryKeyring {
     cipher: CipherAlgorithm,
     kind: u8,
     salt: Vec<u8>,
-    memory: u32,
-    threads: u32,
-    parallel: u32,
+    /// The password KDF's costs; see [`ConnectionParams::kdf_costs`].
+    costs: [u32; 3],
 }
 
 impl MemoryKeyring {
@@ -241,9 +241,7 @@ impl MemoryKeyring {
             cipher: params.cipher,
             kind,
             salt: params.salt.clone(),
-            memory: params.memory,
-            threads: params.threads,
-            parallel: params.parallel,
+            costs: params.kdf_costs(),
         })
     }
 
@@ -257,31 +255,18 @@ impl MemoryKeyring {
     /// [`KeyRingError::AccessDenied`].
     pub fn import(blob: &[u8], password_or_key: &[u8]) -> Result<Self> {
         let header = Self::parse_header(blob)?;
-        if header.memory > MAX_IMPORT_MEMORY_KIB
-            || header.threads > MAX_IMPORT_THREADS
-            || header.parallel > MAX_IMPORT_PARALLEL
-        {
-            return Err(KeyRingError::GeneralError {
-                msg: "the keyring blob asks for unreasonable Argon2 costs".to_string(),
-            });
+        // The costs sit in the unauthenticated header, so they are checked
+        // before the KDF runs.
+        check_stored_kdf_costs(header.costs)?;
+        let mut params = ConnectionParams::default();
+        if header.kind == kind::RAW_KEY {
+            params.key = password_or_key.to_vec();
+        } else {
+            params.password = password_or_key.to_vec();
         }
-        let params = ConnectionParams {
-            key: if header.kind == kind::RAW_KEY {
-                password_or_key.to_vec()
-            } else {
-                Vec::new()
-            },
-            password: if header.kind == kind::RAW_KEY {
-                Vec::new()
-            } else {
-                password_or_key.to_vec()
-            },
-            salt: header.salt.to_vec(),
-            memory: header.memory,
-            threads: header.threads,
-            parallel: header.parallel,
-            cipher: header.cipher,
-        };
+        params.salt = header.salt.to_vec();
+        params.set_kdf_costs(header.costs);
+        params.cipher = header.cipher;
         let key = derive_key_32(&params).map_err(|_| invalid_blob())?;
         let aad_end = HEADER_LEN + header.salt.len();
         let body = &blob[aad_end..];
@@ -298,9 +283,7 @@ impl MemoryKeyring {
             cipher: header.cipher,
             kind: header.kind,
             salt: header.salt.to_vec(),
-            memory: header.memory,
-            threads: header.threads,
-            parallel: header.parallel,
+            costs: header.costs,
         })
     }
 
@@ -317,8 +300,18 @@ impl MemoryKeyring {
             });
         }
         let blob_kind = blob[9];
-        if blob_kind != kind::PASSWORD && blob_kind != kind::RAW_KEY {
-            return Err(invalid_blob());
+        match blob_kind {
+            kind::RAW_KEY => {}
+            // A guard, because `PASSWORD` is one of the two KDF kinds below.
+            id if id == kind::PASSWORD => {}
+            kind::ARGON2ID | kind::PBKDF2_SHA256 => {
+                return Err(KeyRingError::GeneralError {
+                    msg: "this keyring blob was made by a build with a different password \
+                          KDF (fips builds use PBKDF2, others Argon2id)"
+                        .to_string(),
+                });
+            }
+            _ => return Err(invalid_blob()),
         }
         let mut pos = 11;
         let memory = read_u32(blob, &mut pos).ok_or_else(invalid_blob)?;
@@ -339,9 +332,7 @@ impl MemoryKeyring {
         Ok(Header {
             kind: blob_kind,
             cipher: open_cipher(blob[10]).map_err(|_| invalid_blob())?,
-            memory,
-            threads,
-            parallel,
+            costs: [memory, threads, parallel],
             salt,
         })
     }
@@ -365,9 +356,9 @@ impl MemoryKeyring {
         header.push(BLOB_VERSION);
         header.push(self.kind);
         header.push(seal_cipher(self.cipher));
-        header.extend_from_slice(&self.memory.to_le_bytes());
-        header.extend_from_slice(&self.threads.to_le_bytes());
-        header.extend_from_slice(&self.parallel.to_le_bytes());
+        for cost in self.costs {
+            header.extend_from_slice(&cost.to_le_bytes());
+        }
         header.extend_from_slice(&salt_len.to_le_bytes());
         header.extend_from_slice(&self.salt);
 
@@ -399,9 +390,7 @@ impl MemoryKeyring {
             kind::RAW_KEY
         };
         self.salt = new_params.salt.clone();
-        self.memory = new_params.memory;
-        self.threads = new_params.threads;
-        self.parallel = new_params.parallel;
+        self.costs = new_params.kdf_costs();
         self.cipher = new_params.cipher;
         self.key = key;
         Ok(())
@@ -533,14 +522,29 @@ mod tests {
         blob
     }
 
+    #[cfg(feature = "fips")]
+    #[test]
+    fn fips_blobs_record_pbkdf2_and_aes() {
+        let kr = MemoryKeyring::with_params(&password_params("")).unwrap();
+        let blob = kr.export().unwrap();
+        assert_eq!(blob[9], super::kind::PBKDF2_SHA256);
+        assert_eq!(blob[10], super::seal_cipher(CipherAlgorithm::Aes256Gcm));
+        assert!(MemoryKeyring::import(&blob, PASSWORD).is_ok());
+    }
+
     #[test]
     fn import_refuses_unreasonable_costs_before_deriving() {
         // These sit in an unauthenticated header, so they must be bounded
-        // before Argon2 tries to honour them.
+        // before the KDF tries to honour them. A fips build reads only the
+        // first, as the PBKDF2 iteration count.
         for (memory, threads, parallel) in [
             (u32::MAX, 1, 1),
+            #[cfg(not(feature = "fips"))]
             (Argon2Params::DEFAULT_M_COST, u32::MAX, 1),
+            #[cfg(not(feature = "fips"))]
             (Argon2Params::DEFAULT_M_COST, 1, u32::MAX),
+            #[cfg(feature = "fips")]
+            (crate::file_common::MAX_ITERATIONS + 1, 0, 0),
         ] {
             let blob = blob_with_costs(memory, threads, parallel, 8);
             assert!(matches!(
@@ -598,6 +602,7 @@ mod tests {
         assert!(MemoryKeyring::import(b"", PASSWORD).is_err());
     }
 
+    #[cfg(not(feature = "fips"))]
     #[test]
     fn both_ciphers_and_rekey() {
         for (cipher, other) in [

@@ -21,19 +21,23 @@ use super::turso_common::TursoFile;
 use super::turso_web::{WebIo, unique_db_path};
 use crate::error::KeyRingError;
 
-/// The cipher Turso uses to encrypt database pages.
+/// The cipher Turso uses to encrypt database pages. A `fips` build offers
+/// only AES-256-GCM.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum TursoCipher {
-    /// AEGIS-256 (default)
+    /// AEGIS-256 (default; not in `fips` builds)
+    #[cfg(not(feature = "fips"))]
     #[default]
     Aegis256,
-    /// AES-256-GCM
+    /// AES-256-GCM (the default in `fips` builds)
+    #[cfg_attr(feature = "fips", default)]
     Aes256Gcm,
 }
 
 impl TursoCipher {
     fn as_turso_name(self) -> &'static str {
         match self {
+            #[cfg(not(feature = "fips"))]
             TursoCipher::Aegis256 => "aegis256",
             TursoCipher::Aes256Gcm => "aes256gcm",
         }
@@ -49,8 +53,17 @@ impl Zeroize for TursoCipher {
 impl CipherParam for TursoCipher {
     fn parse(value: &str) -> Result<Self> {
         match value {
+            #[cfg(not(feature = "fips"))]
             "aegis256" | "aegis" => Ok(TursoCipher::Aegis256),
             "aes256gcm" | "aes" => Ok(TursoCipher::Aes256Gcm),
+            #[cfg(feature = "fips")]
+            other => Err(KeyRingError::GeneralError {
+                msg: format!(
+                    "cipher '{}' is not allowed in a fips build; use aes256gcm",
+                    other
+                ),
+            }),
+            #[cfg(not(feature = "fips"))]
             other => Err(KeyRingError::GeneralError {
                 msg: format!("unknown cipher '{}'; use aegis256 or aes256gcm", other),
             }),
@@ -143,7 +156,8 @@ impl TursoKeyring {
 
     /// Open (or create) the keyring in `path` (default `~/.cryptex`).
     pub fn with_params(connection: &ConnectionParams, path: Option<PathBuf>) -> Result<Self> {
-        let file = TursoFile::open(path, builder(connection)?)?;
+        let builder = builder(connection)?;
+        let file = TursoFile::open(path, |p| Ok(builder(p)))?;
         if let Some(db_path) = file.db_path() {
             secure_file(db_path)?;
         }
@@ -289,7 +303,8 @@ impl TursoKeyring {
     /// rekeying fails the original file is left intact and can be reopened
     /// with the old parameters.
     pub fn rekey(self, new_params: &ConnectionParams) -> Result<Self> {
-        let file = self.backing.into_file().rekey(builder(new_params)?)?;
+        let builder = builder(new_params)?;
+        let file = self.backing.into_file().rekey(|p| Ok(builder(p)))?;
         if let Some(db_path) = file.db_path() {
             secure_file(db_path)?;
         }
@@ -357,7 +372,7 @@ mod tests {
 
     #[test]
     fn cipher_param_parses() {
-        assert_eq!(params("password=a").cipher, TursoCipher::Aegis256);
+        assert_eq!(params("password=a").cipher, TursoCipher::default());
         assert_eq!(
             params("password=a cipher=aes256gcm").cipher,
             TursoCipher::Aes256Gcm

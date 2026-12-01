@@ -43,22 +43,39 @@ Currently Mac OS X offers support for a [CLI tool](https://www.netmeister.org/bl
 
 *Cryptex* also supports file-backed keyrings instead of the OS keyring. The `file` feature enables
 the [SQLCipher](https://www.zetetic.net/sqlcipher/) backend, and the `encrypted-vfs` feature enables
-a bundled SQLite VFS encrypted with ChaCha20-Poly1305 by default or AES-256-GCM when requested.
+a bundled SQLite VFS encrypted with XChaCha20-Poly1305 by default or AES-256-GCM when requested.
 The `turso` feature stores secrets in a [Turso](https://github.com/tursodatabase/turso) database
 using Turso's native page encryption (AEGIS-256 by default or AES-256-GCM), and the
 `turso-encrypted-io` feature runs Turso over a custom IO layer that applies the same
-ChaCha20-Poly1305 / AES-256-GCM page encryption as `encrypted-vfs`. Both Turso backends use
+XChaCha20-Poly1305 / AES-256-GCM page encryption as `encrypted-vfs`. Both Turso backends use
 `~/.cryptex/keyring-turso.db3` and depend on a pinned Turso pre-release whose encryption is
 experimental upstream.
 You can check if SQLCipher is enabled by running `allows_file()`.
 
-The file-backed keyrings use two inputs to create the encryption key: a user-selected password and
-random system-generated salt. Similar to how databases use connection strings, this library employs
-a connection string to indicate the values. The basic syntax is:
+The file-backed keyrings derive the encryption key from a password and a salt. Similar to how
+databases use connection strings, this library employs a connection string to indicate the values.
+The SQLCipher and native Turso backends need both:
 
 ```text
 password=<password> salt=<salt value>
 ```
+
+The encrypted VFS and Turso encrypted IO backends generate a random 32-byte salt when they create a
+keyring and store it in a header at the start of the file, along with the cipher and the key
+derivation costs. They need only the password, and a `salt=` value is not used:
+
+```text
+password=<password>
+```
+
+The header is not encrypted, but its SHA-256 digest is bound into every encrypted page, so editing
+it makes the keyring unreadable. When reopening, the header decides the cipher and costs; the
+connection string's `cipher`, `memory`, `threads` and `parallel` only apply to a new keyring or a
+rekey, which writes a new header. New keyrings refuse Argon2 costs below Argon2's own defaults.
+Each page is also bound to its position and to the kind of file it sits in, so pages cannot be
+swapped, or copied between the database, its journal or WAL, and another keyring.
+
+`key=<64 hex digits>` supplies a raw 32-byte key instead of a password.
 
 The password and salt are hashed using Argon2id. The memory cost is measured in KiB blocks, not
 bytes. These defaults are part of the current release configuration and may be tuned in future
@@ -79,9 +96,28 @@ password=<password> salt=<salt value> memory=<integer> threads=<integer> paralle
 For the encrypted VFS and Turso encrypted IO backends, the cipher can also be selected:
 
 ```text
-password=<password> salt=<salt value> cipher=chacha20poly1305
-password=<password> salt=<salt value> cipher=aes256gcm
+password=<password> cipher=xchacha20poly1305
+password=<password> cipher=aes256gcm
 ```
+
+Both store a random nonce with each page. XChaCha20-Poly1305's 192-bit nonce never practically
+repeats. AES-256-GCM's 96-bit nonce is good for about 2^32 page writes under one key, so rekey a
+long-lived AES keyring now and then.
+
+### FIPS mode
+
+The `fips` feature restricts every keyring to FIPS-approved algorithms:
+
+- AES-256-GCM is the only cipher for the encrypted VFS, Turso encrypted IO, native Turso and
+  in-memory keyrings. Asking for XChaCha20, ChaCha20 or AEGIS is an error.
+- Passwords are stretched with PBKDF2-HMAC-SHA256 instead of Argon2id. The connection string takes
+  `iterations=<integer>` (default and minimum `600000`) in place of `memory`, `threads` and
+  `parallel`, and salts must be at least 16 bytes.
+- SQLCipher keeps its own AES-256-CBC with HMAC-SHA512; only the key cryptex hands it changes.
+
+The algorithms are approved, but the implementations are the pure-Rust RustCrypto crates, not a
+CMVP-validated module. A `fips` build and a normal build cannot open each other's keyrings, because
+they derive keys differently, and a `fips` build refuses files that use a non-approved cipher.
 
 For the native Turso backend:
 
@@ -466,11 +502,13 @@ provider=vault addr=https://vault.example.com:8200 token=hvs.xxx key_id=my-hmac-
 
 ## Upgrading to 3.0
 
-3.0 changes how the OS keyrings store secrets:
+3.0 changes how the OS keyrings and the encrypted VFS and Turso encrypted IO keyrings store
+secrets:
 
 - **Windows:** secrets go straight into Credential Manager, which already encrypts them with your login. 2.x also wrapped them in a second DPAPI layer, so 3.0 can't read a 2.x secret correctly: `get` returns the DPAPI blob, not the secret. Read your secrets with 2.x, then write them again with 3.0. Secrets are now stored with `CRED_PERSIST_LOCAL_MACHINE`, so they no longer roam with a domain profile.
 - **macOS:** `set` and `delete` now make one keychain call instead of a lookup followed by a write, so the keychain checks access once. Existing items are read as before. An unsigned build is still asked for access after each rebuild, because macOS ties "Always Allow" to the binary's signature.
 - **Linux:** new items are tagged `application=cryptex` instead of `lox`. Items with the old tag are still read and deleted, and `set` replaces them.
+- **Encrypted VFS and Turso encrypted IO:** the file format changed. Files now start with a header, pages carry a 24-byte nonce slot and XChaCha20-Poly1305 replaces ChaCha20-Poly1305, so 3.0 cannot open a 2.x keyring file. Copy the secrets out with 2.x and into a new 3.0 keyring. Use `cipher=xchacha20poly1305` where you used `cipher=chacha20poly1305`. SQLCipher and native Turso files are unchanged.
 
 ## Using as a library
 

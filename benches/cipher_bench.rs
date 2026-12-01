@@ -38,7 +38,7 @@ fn bench_writes(c: &mut Criterion) {
     let mut group = c.benchmark_group("writes");
 
     for &n in &counts {
-        for cipher in ["chacha20poly1305", "aes256gcm"] {
+        for cipher in ["xchacha20poly1305", "aes256gcm"] {
             let path = bench_dir(&format!("w-{cipher}-{n}"));
             let _ = fs::remove_dir_all(&path);
 
@@ -66,7 +66,7 @@ fn bench_reads(c: &mut Criterion) {
     const N: usize = 50;
     let mut group = c.benchmark_group("reads");
 
-    for cipher in ["chacha20poly1305", "aes256gcm"] {
+    for cipher in ["xchacha20poly1305", "aes256gcm"] {
         let path = bench_dir(&format!("r-{cipher}"));
         let _ = fs::remove_dir_all(&path);
 

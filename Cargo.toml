@@ -70,9 +70,13 @@ js = [
     "dep:wasm-bindgen-futures",
     "dep:js-sys",
 ]
-encrypted-vfs = ["dep:argon2", "dep:dirs", "dep:rusqlite", "rusqlite/bundled", "dep:chacha20poly1305", "dep:aes-gcm", "dep:sqlite-plugin", "dep:getrandom"]
+encrypted-vfs = ["dep:argon2", "dep:dirs", "dep:rusqlite", "rusqlite/bundled", "dep:chacha20poly1305", "dep:aes-gcm", "dep:sqlite-plugin", "dep:getrandom", "dep:sha2"]
 turso = ["dep:argon2", "dep:dirs", "dep:turso", "dep:bindgen", "dep:js-sys", "dep:wasm-bindgen"]
-turso-encrypted-io = ["dep:argon2", "dep:dirs", "dep:turso", "dep:bindgen", "dep:chacha20poly1305", "dep:aes-gcm", "dep:getrandom"]
+turso-encrypted-io = ["dep:argon2", "dep:dirs", "dep:turso", "dep:bindgen", "dep:chacha20poly1305", "dep:aes-gcm", "dep:getrandom", "dep:sha2"]
+# Restricts every keyring to FIPS-approved algorithms: AES-256-GCM and
+# PBKDF2-HMAC-SHA256. The algorithms are approved; the implementations are
+# RustCrypto, not a CMVP-validated module.
+fips = ["dep:pbkdf2", "dep:sha2"]
 linux-secret-service = ["secret-service", "uzers"]
 macos-keychain = ["security-framework", "security-framework-sys", "core-foundation", "core-foundation-sys", "uzers"]
 windows-credentials = ["windows"]
@@ -89,6 +93,7 @@ colored = "3.0"
 dirs = { version = "7.0", optional = true }
 getrandom = { version = "0.4.3", optional = true }
 hex = "0.4"
+pbkdf2 = { version = "0.13", optional = true }
 postcard = { version = "1", default-features = false, features = ["use-std"], optional = true }
 rusqlite = { version = "0.43", default-features = false, optional = true }
 serde = { version = "1", optional = true }
