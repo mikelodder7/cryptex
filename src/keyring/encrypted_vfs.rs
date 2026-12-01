@@ -311,6 +311,27 @@ impl EncryptedVfsKeyring {
     }
 }
 
+impl Drop for EncryptedVfsKeyring {
+    /// SQLite keeps every registered VFS for the life of the process, so the
+    /// cipher is swapped for a throwaway key once the connection is closed.
+    /// The old cipher's key schedule is zeroized when it is dropped.
+    fn drop(&mut self) {
+        let Ok(conn) = self.conn.get_mut() else {
+            return;
+        };
+        // Closing first matters: the connection may still flush pages, and
+        // they must be written under the real key.
+        let Ok(closed) = Connection::open_in_memory() else {
+            return;
+        };
+        *conn = closed;
+        let _ = self.vfs.rotate(ActiveCipher::from_key(
+            CipherAlgorithm::default(),
+            &[0u8; 32],
+        ));
+    }
+}
+
 /// Open the keyring database through the registered encrypted VFS, verify the
 /// key can read it, and ensure the `secrets` table exists.
 fn open_connection(db_path: &Path, vfs_name: &str) -> Result<Connection> {
@@ -327,9 +348,10 @@ fn open_connection(db_path: &Path, vfs_name: &str) -> Result<Connection> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CipherAlgorithm, ConnectionParams, EncryptedVfsKeyring};
+    use super::{CipherAlgorithm, ConnectionParams, EncryptedVfs, EncryptedVfsKeyring};
     use crate::KeyRing;
     use crate::file_common::test_support::TestDir;
+    use std::fs::File;
 
     fn params(s: &str) -> ConnectionParams {
         s.parse().unwrap()
@@ -361,6 +383,34 @@ mod tests {
             let got = kr.get_secret("persist").unwrap();
             assert_eq!(got.0, b"persisted");
         }
+    }
+
+    #[test]
+    fn drop_wipes_the_vfs_key() {
+        let dir = TestDir::new(".test-evfs-drop-wipe");
+        let p = params("password=drop_wipe_test salt=1qaz2wsx3edc4rfv5tgb");
+
+        let mut kr = EncryptedVfsKeyring::with_params(&p, dir.keyring_dir()).unwrap();
+        kr.set_secret("k", b"v").unwrap();
+        // SQLite keeps the registered VFS alive after the keyring is gone;
+        // this clone shares its cipher.
+        let vfs = kr.vfs.clone();
+        let db_path = kr.db_path.clone();
+        let reads_file = |vfs: &EncryptedVfs| {
+            let mut file = File::open(&db_path).unwrap();
+            let cipher = vfs.cipher.read().unwrap();
+            cipher.read_at(&mut file, 0, &mut [0u8; 16]).is_ok()
+        };
+        assert!(reads_file(&vfs));
+
+        drop(kr);
+        assert!(
+            !reads_file(&vfs),
+            "the dropped keyring's VFS still holds its key"
+        );
+
+        let mut kr = EncryptedVfsKeyring::with_params(&p, dir.keyring_dir()).unwrap();
+        assert_eq!(kr.get_secret("k").unwrap().0, b"v");
     }
 
     #[test]

@@ -20,6 +20,7 @@ use chacha20poly1305::{
 };
 use std::io;
 use std::iter;
+use zeroize::Zeroizing;
 
 pub(crate) const LOGICAL_PAGE_SIZE: usize = 4096;
 const NONCE_SIZE: usize = 12;
@@ -93,11 +94,13 @@ impl ActiveCipher {
             aad: &aad,
         };
 
-        let pt = match self {
-            Self::ChaCha(c) => c.decrypt(&nonce, payload),
-            Self::Aes(c) => c.decrypt(&nonce, payload),
-        }
-        .map_err(|_| io::Error::other("decryption failed"))?;
+        let pt = Zeroizing::new(
+            match self {
+                Self::ChaCha(c) => c.decrypt(&nonce, payload),
+                Self::Aes(c) => c.decrypt(&nonce, payload),
+            }
+            .map_err(|_| io::Error::other("decryption failed"))?,
+        );
 
         let mut result = [0u8; LOGICAL_PAGE_SIZE];
         result.copy_from_slice(&pt);
@@ -129,7 +132,7 @@ impl ActiveCipher {
         data: &mut [u8],
     ) -> io::Result<usize> {
         for chunk in page_chunks(offset, data.len()) {
-            let page = self.load_page(store, chunk.page_no)?;
+            let page = Zeroizing::new(self.load_page(store, chunk.page_no)?);
             data[chunk.buf_pos..chunk.buf_pos + chunk.len]
                 .copy_from_slice(&page[chunk.intra..chunk.intra + chunk.len]);
         }
@@ -144,11 +147,11 @@ impl ActiveCipher {
         data: &[u8],
     ) -> io::Result<usize> {
         for chunk in page_chunks(offset, data.len()) {
-            let mut page = if chunk.len == LOGICAL_PAGE_SIZE {
+            let mut page = Zeroizing::new(if chunk.len == LOGICAL_PAGE_SIZE {
                 [0u8; LOGICAL_PAGE_SIZE]
             } else {
                 self.load_page(store, chunk.page_no)?
-            };
+            });
             page[chunk.intra..chunk.intra + chunk.len]
                 .copy_from_slice(&data[chunk.buf_pos..chunk.buf_pos + chunk.len]);
 

@@ -24,8 +24,8 @@ use std::thread::{self, Thread};
 
 use super::file_common::{
     CREATE_SECRETS_SQL, DELETE_SECRET_SQL, SELECT_IDS_SQL, SELECT_SECRET_SQL, SecretStore,
-    UPSERT_SECRET_SQL, VERIFY_KEY_SQL, acquire_single_opener_lock, decode_secret, get_keyring_file,
-    invalid_key, sibling_path,
+    UPSERT_SECRET_SQL, VERIFY_KEY_SQL, acquire_single_opener_lock, create_private_file,
+    decode_secret, get_keyring_file, invalid_key, sibling_path,
 };
 use crate::error::KeyRingError;
 use zeroize::Zeroizing;
@@ -223,6 +223,7 @@ impl TursoFile {
     {
         let db_path = get_keyring_file(path, KEYRING_FILE)?;
         let lock = acquire_single_opener_lock(&db_path)?;
+        create_private_file(&db_path)?;
         let store = TursoStore::open(builder(path_str(&db_path)?))?;
         Ok(Self {
             store,
@@ -290,6 +291,7 @@ impl TursoFile {
         };
         let tmp_path = db_path.with_extension("cryptex-rekey-tmp");
         remove_db_files(&tmp_path)?;
+        create_private_file(&tmp_path)?;
 
         let copied = TursoStore::open(builder(path_str(&tmp_path)?)).and_then(|tmp| {
             self.store.copy_into(&tmp)?;

@@ -17,11 +17,18 @@ use crate::error::KeyRingError;
 ))]
 use std::fs;
 #[cfg(any(
+    feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",
     feature = "turso-encrypted-io"
 ))]
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::OpenOptions;
+#[cfg(any(
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
+use std::fs::{File, TryLockError};
 use std::iter;
 #[cfg(any(
     feature = "file",
@@ -247,8 +254,8 @@ impl<C: CipherParam> ConnectionParams<C> {
     fn param(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "key" => {
-                self.key = hex::decode(value).map_err(|e| KeyRingError::GeneralError {
-                    msg: format!("invalid hex key: {}", e),
+                self.key = hex::decode(value).map_err(|_| KeyRingError::GeneralError {
+                    msg: "invalid hex key".to_string(),
                 })?
             }
             "password" => self.password = value.as_bytes().to_vec(),
@@ -399,8 +406,11 @@ pub(crate) fn derive_key_32<C: CipherParam>(
     feature = "turso-encrypted-io",
 ))]
 /// Resolve the keyring file `file_name` inside `in_path` (default
-/// `~/.cryptex`), creating and securing the directory.
+/// `~/.cryptex`), creating the directory if needed. Only a directory cryptex
+/// owns (the default, or one it just created) is restricted and hidden; a
+/// caller's existing folder is left as it is.
 pub(crate) fn get_keyring_file(in_path: Option<PathBuf>, file_name: &str) -> Result<PathBuf> {
+    let is_default = in_path.is_none();
     let mut path = match in_path {
         None => {
             // WASI has no home directory, and `CARGO_MANIFEST_DIR` is the
@@ -420,19 +430,23 @@ pub(crate) fn get_keyring_file(in_path: Option<PathBuf>, file_name: &str) -> Res
         Some(path) => path,
     };
 
-    if !path.is_dir() {
+    let created = !path.is_dir();
+    if created {
         fs::create_dir_all(&path).map_err(|e| KeyRingError::GeneralError {
             msg: format!("unable to create folder {}: {}", path.display(), e),
         })?;
     }
-    secure_dir(&path)?;
-    make_hidden(&path);
+    if is_default || created {
+        secure_dir(&path)?;
+        make_hidden(&path);
+    }
     path.push(file_name);
     Ok(path)
 }
 
 /// [`OpenOptions`] that create files readable and writable by the owner only.
 #[cfg(any(
+    feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",
     feature = "turso-encrypted-io"
@@ -446,6 +460,7 @@ pub(crate) fn private_open_options() -> OpenOptions {
 #[cfg(all(
     unix,
     any(
+        feature = "file",
         feature = "encrypted-vfs",
         feature = "turso",
         feature = "turso-encrypted-io"
@@ -459,6 +474,7 @@ fn restrict_to_owner(opts: &mut OpenOptions) {
 #[cfg(all(
     not(unix),
     any(
+        feature = "file",
         feature = "encrypted-vfs",
         feature = "turso",
         feature = "turso-encrypted-io"
@@ -553,6 +569,22 @@ fn secure_dir(path: &Path) -> Result<()> {
 ))]
 fn secure_dir(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+/// Create `path` as an empty owner-only file if it does not exist yet, so a
+/// database library that opens it next never creates it with umask
+/// permissions. An existing file is left untouched.
+#[cfg(any(feature = "file", feature = "turso", feature = "turso-encrypted-io"))]
+pub(crate) fn create_private_file(path: &Path) -> Result<()> {
+    private_open_options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map(drop)
+        .map_err(|e| KeyRingError::GeneralError {
+            msg: format!("unable to create keyring file {}: {}", path.display(), e),
+        })
 }
 
 /// Restrict the database file itself to owner-only access (defense in depth
@@ -673,11 +705,9 @@ impl<'a> Parser<'a> {
     fn consume(&mut self, target: char) -> Result<()> {
         match self.it.next() {
             Some((_, c)) if c == target => Ok(()),
-            Some((i, c)) => Err(KeyRingError::GeneralError {
-                msg: format!(
-                    "unexpected character at byte {}: expected `{}` but got `{}`",
-                    i, target, c
-                ),
+            // The offending character is not echoed: it may be part of a secret.
+            Some((i, _)) => Err(KeyRingError::GeneralError {
+                msg: format!("unexpected character at byte {}: expected `{}`", i, target),
             }),
             None => Err(KeyRingError::GeneralError {
                 msg: "unexpected EOF".to_string(),
@@ -700,7 +730,7 @@ impl<'a> Parser<'a> {
         if s.is_empty() { None } else { Some(s) }
     }
 
-    fn value(&mut self) -> Result<String> {
+    fn value(&mut self) -> Result<Zeroizing<String>> {
         if self.consume_if('\'') {
             let value = self.quoted_value()?;
             self.consume('\'')?;
@@ -710,8 +740,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn simple_value(&mut self) -> Result<String> {
-        let mut value = String::new();
+    fn simple_value(&mut self) -> Result<Zeroizing<String>> {
+        // Sized up front so pushing never reallocates and strands a copy.
+        let mut value = Zeroizing::new(String::with_capacity(self.s.len()));
 
         while let Some(&(_, c)) = self.it.peek() {
             if c.is_whitespace() {
@@ -737,8 +768,9 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn quoted_value(&mut self) -> Result<String> {
-        let mut value = String::new();
+    fn quoted_value(&mut self) -> Result<Zeroizing<String>> {
+        // Sized up front so pushing never reallocates and strands a copy.
+        let mut value = Zeroizing::new(String::with_capacity(self.s.len()));
 
         while let Some(&(_, c)) = self.it.peek() {
             if c == '\'' {
@@ -760,7 +792,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parameter(&mut self) -> Result<Option<(&'a str, String)>> {
+    fn parameter(&mut self) -> Result<Option<(&'a str, Zeroizing<String>)>> {
         self.skip_ws();
         let keyword = match self.keyword() {
             Some(keyword) => keyword,
@@ -857,6 +889,14 @@ mod tests {
     }
 
     #[test]
+    fn errors_do_not_echo_secret_characters() {
+        for (s, leaked) in [("password=pw salt Q", 'Q'), ("key=zz", 'z')] {
+            let err = s.parse::<ConnectionParams>().err().unwrap().to_string();
+            assert!(!err.contains(leaked), "{err}");
+        }
+    }
+
+    #[test]
     fn raw_key_bypasses_argon2() {
         let p: ConnectionParams = "key=aabb".parse().unwrap();
         assert_eq!(&*derive_key(&p).unwrap(), &[0xaa, 0xbb]);
@@ -871,5 +911,44 @@ mod tests {
         assert_eq!(ka.len(), 32);
         assert_eq!(ka, derive_key(&b).unwrap());
         assert_ne!(ka, derive_key(&c).unwrap());
+    }
+
+    #[cfg(all(unix, feature = "file"))]
+    #[test]
+    fn caller_folder_permissions_are_left_alone() {
+        use super::get_keyring_file;
+        use super::test_support::TestDir;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new(".test-caller-folder-mode");
+        std::fs::create_dir_all(&*dir).unwrap();
+        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        get_keyring_file(dir.keyring_dir(), "k.db3").unwrap();
+        let mode = std::fs::metadata(&*dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        let created = dir.join("new");
+        get_keyring_file(Some(created.clone()), "k.db3").unwrap();
+        let mode = std::fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[cfg(all(unix, feature = "file"))]
+    #[test]
+    fn private_file_is_owner_only_and_keeps_content() {
+        use super::create_private_file;
+        use super::test_support::TestDir;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new(".test-private-file");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let path = dir.join("k.db3");
+        create_private_file(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        std::fs::write(&path, b"existing").unwrap();
+        create_private_file(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     }
 }

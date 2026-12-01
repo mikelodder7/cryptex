@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
-use super::file_common::{NoCipher, derive_key, file_keyring, get_keyring_file, secure_file};
+use super::file_common::{
+    NoCipher, create_private_file, derive_key, file_keyring, get_keyring_file, secure_file,
+};
 use super::sqlite_common::{KEYRING_FILE, init_schema, lock_connection};
 use crate::error::KeyRingError;
 
@@ -45,6 +47,7 @@ impl SqlCipherKeyring {
     pub fn with_params(connection: &ConnectionParams, path: Option<PathBuf>) -> Result<Self> {
         let hex_key = Zeroizing::new(hex::encode(&*derive_key(connection)?));
         let db_path = get_keyring_file(path, KEYRING_FILE)?;
+        create_private_file(&db_path)?;
         let conn = Connection::open(&db_path)?;
         secure_file(&db_path)?;
         conn.pragma_update(None, "key", hex_key.as_str())
