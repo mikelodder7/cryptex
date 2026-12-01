@@ -13,7 +13,7 @@ keywords = ["secrets", "vault", "keyring"]
 license = "MIT/Apache-2.0"
 repository = "https://github.com/mikelodder7/cryptex"
 readme = "README.md"
-version = "2.5.0"
+version = "3.0.0"
 
 # `all-features` is not used: the browser-only features (web-storage,
 # indexeddb, opfs, js) are rejected on non-wasm targets on purpose.
@@ -171,7 +171,6 @@ secret-service = { version = "5", features = ["rt-tokio-crypto-rust"], optional 
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",
-    "Win32_Security_Cryptography",
 ], optional = true }
 
 [build-dependencies]

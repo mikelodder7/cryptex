@@ -6,6 +6,11 @@ use security_framework::os::macos::keychain::*;
 use security_framework::os::macos::passwords::{
     SecAuthenticationType, SecProtocolType, find_generic_password, find_internet_password,
 };
+use security_framework::passwords::{
+    delete_generic_password_options, generic_password, set_generic_password_options,
+};
+use security_framework::passwords_options::PasswordOptions;
+use security_framework_sys::base::errSecItemNotFound;
 use security_framework_sys::item::{
     kSecClass, kSecClassGenericPassword, kSecClassInternetPassword, kSecMatchLimit,
     kSecMatchLimitAll, kSecReturnAttributes,
@@ -18,7 +23,7 @@ use core_foundation::dictionary::{
 };
 
 use core_foundation::array::CFArray;
-use core_foundation::base::{CFRelease, CFType, CFTypeRef, FromVoid, kCFAllocatorDefault};
+use core_foundation::base::{CFType, CFTypeRef, FromVoid, TCFType, kCFAllocatorDefault};
 use core_foundation::boolean::kCFBooleanTrue;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
@@ -30,7 +35,6 @@ use crate::error::KeyRingError;
 use std::collections::BTreeMap;
 
 pub struct MacOsKeyRing {
-    keychain: SecKeychain,
     service: String,
 }
 
@@ -41,6 +45,12 @@ unsafe impl Sync for MacOsKeyRing {}
 impl MacOsKeyRing {
     fn get_target_name(&self, id: &str) -> String {
         [get_username(), id.to_string()].join(":")
+    }
+
+    /// Each operation is a single SecItem call, so the keychain checks
+    /// access once instead of once to find the item and again to use it.
+    fn options(&self, id: &str) -> PasswordOptions {
+        PasswordOptions::new_generic_password(&self.service, &self.get_target_name(id))
     }
 
     fn _find_internet_password(
@@ -142,36 +152,25 @@ impl MacOsKeyRing {
 
 impl DynKeyRing for MacOsKeyRing {
     fn get_secret(&mut self, id: &str) -> Result<KeyRingSecret> {
-        let (pass, _) = self
-            .keychain
-            .find_generic_password(&self.service, &self.get_target_name(id))
-            .map_err(KeyRingError::from)?;
-        Ok(KeyRingSecret(pass.to_owned()))
+        generic_password(self.options(id))
+            .map(KeyRingSecret)
+            .map_err(KeyRingError::from)
     }
 
     fn set_secret(&mut self, id: &str, secret: &[u8]) -> Result<()> {
-        self.keychain
-            .set_generic_password(&self.service, &self.get_target_name(id), secret)
-            .map_err(|e| e.into())
+        set_generic_password_options(secret, self.options(id)).map_err(KeyRingError::from)
     }
 
     fn delete_secret(&mut self, id: &str) -> Result<()> {
-        let (_, item) = self
-            .keychain
-            .find_generic_password(&self.service, &self.get_target_name(id))
-            .map_err(KeyRingError::from)?;
-        item.delete();
-        Ok(())
+        delete_generic_password_options(self.options(id)).map_err(KeyRingError::from)
     }
 }
 
 impl NewKeyRing for MacOsKeyRing {
     fn new<S: AsRef<str>>(service: S) -> Result<Self> {
-        let keyring = MacOsKeyRing {
-            keychain: SecKeychain::default().map_err(KeyRingError::from)?,
+        Ok(MacOsKeyRing {
             service: service.as_ref().to_string(),
-        };
-        Ok(keyring)
+        })
     }
 }
 
@@ -250,61 +249,73 @@ impl ListKeyRing for MacOsKeyRing {
             for subtype in &types[..] {
                 CFDictionarySetValue(query, kSecClass as *const c_void, *subtype as *const c_void);
                 let mut result: CFTypeRef = std::ptr::null_mut();
-                SecItemCopyMatching(query, &mut result);
+                let status = SecItemCopyMatching(query, &mut result);
+                if status == errSecItemNotFound {
+                    continue;
+                }
+                if status != 0 || result.is_null() {
+                    return Err(KeyRingError::from(
+                        security_framework::base::Error::from_code(status),
+                    ));
+                }
 
-                let item = CFType::from_void(result);
+                // SAFETY: SecItemCopyMatching succeeded and returned a +1
+                // reference, which `item` now owns and releases on drop.
+                let item = CFType::wrap_under_create_rule(result);
 
                 let array = item
                     .downcast::<CFArray<*const c_void>>()
-                    .unwrap()
+                    .ok_or_else(|| KeyRingError::from("Keychain returned an unexpected list"))?
                     .get_all_values();
 
                 for j in array {
                     let ty = CFType::from_void(j);
                     let dict = ty
                         .downcast::<CFDictionary<*const c_void, *const c_void>>()
-                        .unwrap();
+                        .ok_or_else(|| {
+                            KeyRingError::from("Keychain returned an unexpected item")
+                        })?;
 
                     let (dict_keys, dict_values) = dict.get_keys_and_values();
                     let mut value = BTreeMap::new();
 
                     for k in 0..dict_keys.len() {
-                        let dict_key = keyring_type_to_string(dict_keys[k]);
+                        let dict_key = keyring_type_to_string(dict_keys[k])?;
 
                         match dict_key.as_str() {
                             "svce" => value.insert(
                                 "service".to_string(),
-                                keyring_type_to_string(dict_values[k]),
+                                keyring_type_to_string(dict_values[k])?,
                             ),
                             "acct" => value.insert(
                                 "account".to_string(),
-                                keyring_type_to_string(dict_values[k]),
+                                keyring_type_to_string(dict_values[k])?,
                             ),
                             "atyp" => value.insert(
                                 "authentication_type".to_string(),
                                 format!(
                                     "{:?}",
-                                    parse_authentication(&keyring_type_to_string(dict_values[k]))?
+                                    parse_authentication(&keyring_type_to_string(dict_values[k])?)?
                                 ),
                             ),
                             "ptcl" => value.insert(
                                 "protocol".to_string(),
                                 format!(
                                     "{:?}",
-                                    parse_protocol(&keyring_type_to_string(dict_values[k]))?
+                                    parse_protocol(&keyring_type_to_string(dict_values[k])?)?
                                 ),
                             ),
                             "srvr" => value.insert(
                                 "server".to_string(),
-                                keyring_type_to_string(dict_values[k]),
+                                keyring_type_to_string(dict_values[k])?,
                             ),
                             "port" => value.insert(
                                 "port".to_string(),
-                                keyring_type_to_i64(dict_values[k]).to_string(),
+                                keyring_type_to_i64(dict_values[k])?.to_string(),
                             ),
                             "class" => value.insert(
                                 "kind".to_string(),
-                                match keyring_type_to_string(dict_values[k]).as_str() {
+                                match keyring_type_to_string(dict_values[k])?.as_str() {
                                     "inet" => "internet".to_string(),
                                     "genp" => "generic".to_string(),
                                     _ => "".to_string(),
@@ -316,8 +327,6 @@ impl ListKeyRing for MacOsKeyRing {
 
                     out.push(value);
                 }
-
-                CFRelease(result);
             }
         };
 
@@ -325,22 +334,26 @@ impl ListKeyRing for MacOsKeyRing {
     }
 }
 
-fn keyring_type_to_string(value: *const c_void) -> String {
+fn keyring_type_to_string(value: *const c_void) -> Result<String> {
     let new_value = unsafe { CFType::from_void(value) };
-    let value_string = new_value.downcast::<CFString>().unwrap();
-    value_string.to_string()
+    new_value
+        .downcast::<CFString>()
+        .map(|s| s.to_string())
+        .ok_or_else(|| KeyRingError::from("Keychain attribute is not a string"))
 }
 
-fn keyring_type_to_i64(value: *const c_void) -> i64 {
+fn keyring_type_to_i64(value: *const c_void) -> Result<i64> {
     let new_value = unsafe { CFType::from_void(value) };
-    let value_usize = new_value.downcast::<CFNumber>().unwrap();
-    match value_usize.to_i64() {
+    let value_usize = new_value
+        .downcast::<CFNumber>()
+        .ok_or_else(|| KeyRingError::from("Keychain attribute is not a number"))?;
+    Ok(match value_usize.to_i64() {
         Some(i) => i,
         None => match value_usize.to_f64() {
             Some(f) => f as i64,
             None => 0,
         },
-    }
+    })
 }
 
 fn can_find_generic(criteria: &BTreeMap<String, String>) -> bool {

@@ -464,6 +464,14 @@ provider=vault addr=https://vault.example.com:8200 token=hvs.xxx key_id=my-hmac-
 
 ---
 
+## Upgrading to 3.0
+
+3.0 changes how the OS keyrings store secrets:
+
+- **Windows:** secrets go straight into Credential Manager, which already encrypts them with your login. 2.x also wrapped them in a second DPAPI layer, so 3.0 can't read a 2.x secret correctly: `get` returns the DPAPI blob, not the secret. Read your secrets with 2.x, then write them again with 3.0. Secrets are now stored with `CRED_PERSIST_LOCAL_MACHINE`, so they no longer roam with a domain profile.
+- **macOS:** `set` and `delete` now make one keychain call instead of a lookup followed by a write, so the keychain checks access once. Existing items are read as before. An unsigned build is still asked for access after each rebuild, because macOS ties "Always Allow" to the binary's signature.
+- **Linux:** new items are tagged `application=cryptex` instead of `lox`. Items with the old tag are still read and deleted, and `set` replaces them.
+
 ## Using as a library
 
 This crate enables running as a Rust library.

@@ -8,14 +8,11 @@ use std::iter::once;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
 use crate::error::KeyRingError;
-use ::windows::Win32::Foundation::{FILETIME, HLOCAL, LocalFree};
+use ::windows::Win32::Foundation::FILETIME;
 use ::windows::Win32::Security::Credentials::{
-    CRED_ENUMERATE_ALL_CREDENTIALS, CRED_ENUMERATE_FLAGS, CRED_FLAGS, CRED_PERSIST_ENTERPRISE,
+    CRED_ENUMERATE_ALL_CREDENTIALS, CRED_ENUMERATE_FLAGS, CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE,
     CRED_TYPE_GENERIC, CREDENTIAL_ATTRIBUTEW, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree,
     CredReadW, CredWriteW,
-};
-use ::windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData,
 };
 use ::windows::core::{PCWSTR, PWSTR};
 use std::collections::BTreeMap;
@@ -55,33 +52,23 @@ impl DynKeyRing for WindowsOsKeyRing {
         })?;
 
         let credential: CREDENTIALW = unsafe { *pcredential };
-
-        let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: credential.CredentialBlobSize,
-            pbData: credential.CredentialBlob,
-        };
-
-        let mut out_blob = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: std::ptr::null_mut(),
-        };
-
-        let res =
-            match unsafe { CryptUnprotectData(&in_blob, None, None, None, None, 0, &mut out_blob) }
-            {
-                Err(_) => Err(KeyRingError::from("Windows Crypt Unprotect Data Error")),
-                Ok(()) => {
-                    let secret = unsafe {
-                        std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize)
-                    };
-                    let r = Ok(KeyRingSecret(secret.to_vec()));
-                    secret.zeroize();
-                    r
-                }
+        let secret = if credential.CredentialBlob.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: CredReadW succeeded, so CredentialBlob points to
+            // CredentialBlobSize bytes owned by `pcredential` until CredFree.
+            let blob = unsafe {
+                std::slice::from_raw_parts_mut(
+                    credential.CredentialBlob,
+                    credential.CredentialBlobSize as usize,
+                )
             };
+            let secret = blob.to_vec();
+            blob.zeroize();
+            secret
+        };
         unsafe { CredFree(pcredential as *const c_void) };
-        unsafe { LocalFree(Some(HLOCAL(out_blob.pbData as _))) };
-        res
+        Ok(KeyRingSecret(secret))
     }
 
     fn set_secret(&mut self, id: &str, secret: &[u8]) -> Result<()> {
@@ -90,30 +77,6 @@ impl DynKeyRing for WindowsOsKeyRing {
         let attributes: *mut CREDENTIAL_ATTRIBUTEW = std::ptr::null_mut();
         let mut user_name = to_utf16_bytes(&self.username);
         let mut secret_cp = secret.to_vec();
-
-        let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: secret.len() as u32,
-            pbData: secret_cp.as_mut_ptr(),
-        };
-        let mut out_blob = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: std::ptr::null_mut(),
-        };
-
-        unsafe {
-            CryptProtectData(
-                &in_blob,
-                PCWSTR(target_name.as_ptr()),
-                None,
-                None,
-                None,
-                0,
-                &mut out_blob,
-            )
-        }
-        .map_err(|_| KeyRingError::from("Windows Crypt Protect Data Error"))?;
-
-        secret_cp.zeroize();
 
         let credential = CREDENTIALW {
             Flags: CRED_FLAGS(0),
@@ -124,9 +87,9 @@ impl DynKeyRing for WindowsOsKeyRing {
                 dwHighDateTime: 0,
                 dwLowDateTime: 0,
             },
-            CredentialBlobSize: out_blob.cbData,
-            CredentialBlob: out_blob.pbData,
-            Persist: CRED_PERSIST_ENTERPRISE,
+            CredentialBlobSize: secret_cp.len() as u32,
+            CredentialBlob: secret_cp.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
             Attributes: attributes,
             AttributeCount: 0,
             TargetAlias: PWSTR(empty.as_mut_ptr()),
@@ -136,7 +99,7 @@ impl DynKeyRing for WindowsOsKeyRing {
             Err(_) => Err(KeyRingError::from("Windows Vault Error")),
             Ok(()) => Ok(()),
         };
-        unsafe { LocalFree(Some(HLOCAL(out_blob.pbData as _))) };
+        secret_cp.zeroize();
         res
     }
 

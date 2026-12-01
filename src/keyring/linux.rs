@@ -3,7 +3,7 @@
     SPDX-License-Identifier: Apache-2.0
 */
 use secret_service::EncryptionType;
-use secret_service::blocking::SecretService;
+use secret_service::blocking::{Collection, Item, SecretService};
 
 use super::*;
 use crate::error::KeyRingError;
@@ -20,8 +20,14 @@ unsafe impl<'a> Send for LinuxOsKeyRing<'a> {}
 
 unsafe impl<'a> Sync for LinuxOsKeyRing<'a> {}
 
-impl<'a> DynKeyRing for LinuxOsKeyRing<'a> {
-    fn get_secret(&mut self, id: &str) -> Result<KeyRingSecret> {
+/// The `application` attribute tagged on every item this keyring writes.
+const APPLICATION: &str = "cryptex";
+/// The `application` attribute written by releases before 3.0, still read so
+/// existing items keep working.
+const LEGACY_APPLICATION: &str = "lox";
+
+impl<'a> LinuxOsKeyRing<'a> {
+    fn unlocked_collection(&self) -> Result<Collection<'_>> {
         let collection = self
             .keychain
             .get_default_collection()
@@ -29,65 +35,66 @@ impl<'a> DynKeyRing for LinuxOsKeyRing<'a> {
         if collection.is_locked().map_err(KeyRingError::from)? {
             collection.unlock().map_err(KeyRingError::from)?
         }
-        let attributes = HashMap::from([
-            ("application", "lox"),
+        Ok(collection)
+    }
+
+    fn attributes<'b>(&'b self, application: &'b str, id: &'b str) -> HashMap<&'b str, &'b str> {
+        HashMap::from([
+            ("application", application),
             ("service", self.service.as_str()),
             ("username", self.username.as_str()),
             ("id", id),
-        ]);
-        let search = collection
-            .search_items(attributes)
-            .map_err(KeyRingError::from)?;
-        let item = search.first().ok_or(KeyRingError::ItemNotFound)?;
+        ])
+    }
+
+    /// Finds the item for `id`, preferring the current tag over the legacy one.
+    fn find_item<'c>(&self, collection: &'c Collection<'_>, id: &str) -> Result<Option<Item<'c>>> {
+        for application in [APPLICATION, LEGACY_APPLICATION] {
+            let search = collection
+                .search_items(self.attributes(application, id))
+                .map_err(KeyRingError::from)?;
+            if let Some(item) = search.into_iter().next() {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<'a> DynKeyRing for LinuxOsKeyRing<'a> {
+    fn get_secret(&mut self, id: &str) -> Result<KeyRingSecret> {
+        let collection = self.unlocked_collection()?;
+        let item = self
+            .find_item(&collection, id)?
+            .ok_or(KeyRingError::ItemNotFound)?;
         let secret = item.get_secret().map_err(KeyRingError::from)?;
         Ok(KeyRingSecret(secret))
     }
 
     fn set_secret(&mut self, id: &str, secret: &[u8]) -> Result<()> {
-        let collection = self
-            .keychain
-            .get_default_collection()
-            .map_err(KeyRingError::from)?;
-        if collection.is_locked().map_err(KeyRingError::from)? {
-            collection.unlock().map_err(KeyRingError::from)?
-        }
-        let attributes = HashMap::from([
-            ("application", "lox"),
-            ("service", self.service.as_str()),
-            ("username", self.username.as_str()),
-            ("id", id),
-        ]);
+        let collection = self.unlocked_collection()?;
         collection
             .create_item(
                 &format!("Secret for {}", id),
-                attributes,
+                self.attributes(APPLICATION, id),
                 secret,
                 true,
                 "text/plain",
             )
             .map_err(KeyRingError::from)?;
-        Ok(())
+        // Drop a legacy copy so a later delete can't resurface the old secret.
+        let legacy = collection
+            .search_items(self.attributes(LEGACY_APPLICATION, id))
+            .map_err(KeyRingError::from)?;
+        legacy
+            .iter()
+            .try_for_each(|item| item.delete().map_err(KeyRingError::from))
     }
 
     fn delete_secret(&mut self, id: &str) -> Result<()> {
-        let collection = self
-            .keychain
-            .get_default_collection()
-            .map_err(KeyRingError::from)?;
-        if collection.is_locked().map_err(KeyRingError::from)? {
-            collection.unlock().map_err(KeyRingError::from)?
-        }
-        let attributes = HashMap::from([
-            ("application", "lox"),
-            ("service", self.service.as_str()),
-            ("username", self.username.as_str()),
-            ("id", id),
-        ]);
-        let search = collection
-            .search_items(attributes)
-            .map_err(KeyRingError::from)?;
-        let item = search
-            .first()
+        let collection = self.unlocked_collection()?;
+        let item = self
+            .find_item(&collection, id)?
             .ok_or_else(|| KeyRingError::from("No secret found"))?;
         item.delete().map_err(KeyRingError::from)
     }
