@@ -67,10 +67,9 @@ impl SqlCipherKeyring {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionParams, KEYRING_FILE, SqlCipherKeyring, get_keyring_file};
+    use super::{ConnectionParams, SqlCipherKeyring};
+    use crate::KeyRing;
     use crate::file_common::test_support::TestDir;
-    use crate::{KeyRing, NewKeyRing};
-    use std::fs;
 
     #[test]
     #[cfg_attr(
@@ -78,45 +77,24 @@ mod tests {
         ignore = "SQLCipher overflows the Windows test stack in CI"
     )]
     fn works() {
+        let dir = TestDir::new(".test-sqlcipher-works");
+        let params = |s: &str| s.parse::<ConnectionParams>().unwrap();
+        let good = params("password=works_test salt=1qaz2wsx3edc4rfv5tgb6yhn");
         {
-            let file = get_keyring_file(None, KEYRING_FILE).unwrap();
-            let _ = fs::remove_file(file);
+            let mut keyring = SqlCipherKeyring::with_params(&good, dir.keyring_dir()).unwrap();
+            keyring.set_secret("test_key", b"letmeinplease!").unwrap();
+            assert_eq!(keyring.get_secret("test_key").unwrap().0, b"letmeinplease!");
+            keyring.delete_secret("test_key").unwrap();
+            assert!(keyring.get_secret("test_key").is_err());
+            keyring.set_secret("test_key2", b"bonuskey").unwrap();
+            assert_eq!(keyring.keys().unwrap(), vec!["test_key2".to_string()]);
         }
         {
-            let res_keyring =
-                SqlCipherKeyring::new("password=works_test salt=1qaz2wsx3edc4rfv5tgb6yhn");
-            assert!(res_keyring.is_ok());
-            let mut keyring = res_keyring.unwrap();
-            let res = keyring.set_secret("test_key", b"letmeinplease!");
-            assert!(res.is_ok());
-            let res = keyring.get_secret("test_key");
-            assert!(res.is_ok());
-            assert_eq!(res.unwrap().0, b"letmeinplease!");
-            let res = keyring.delete_secret("test_key");
-            assert!(res.is_ok());
-            let res = keyring.get_secret("test_key");
-            assert!(res.is_err());
-            let res = keyring.set_secret("test_key2", b"bonuskey");
-            assert!(res.is_ok());
+            let mut keyring = SqlCipherKeyring::with_params(&good, dir.keyring_dir()).unwrap();
+            assert_eq!(keyring.get_secret("test_key2").unwrap().0, b"bonuskey");
         }
-        {
-            let res_keyring =
-                SqlCipherKeyring::new("password=works_test salt=1qaz2wsx3edc4rfv5tgb6yhn");
-            assert!(res_keyring.is_ok());
-            let mut keyring = res_keyring.unwrap();
-            let res = keyring.get_secret("test_key2");
-            assert!(res.is_ok());
-            assert_eq!(res.unwrap().0, b"bonuskey");
-        }
-        {
-            let res_keyring =
-                SqlCipherKeyring::new("password=badpassword salt=somethingelselikesalt");
-            assert!(res_keyring.is_err());
-        }
-        {
-            let file = get_keyring_file(None, KEYRING_FILE).unwrap();
-            let _ = fs::remove_file(file);
-        }
+        let bad = params("password=badpassword salt=somethingelselikesalt");
+        assert!(SqlCipherKeyring::with_params(&bad, dir.keyring_dir()).is_err());
     }
 
     #[test]

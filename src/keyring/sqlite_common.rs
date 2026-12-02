@@ -10,8 +10,8 @@ use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
 use super::file_common::{
-    CREATE_SECRETS_SQL, DELETE_SECRET_SQL, SELECT_SECRET_SQL, SecretStore, UPSERT_SECRET_SQL,
-    VERIFY_KEY_SQL, decode_secret, invalid_key,
+    CREATE_SECRETS_SQL, DELETE_SECRET_SQL, SELECT_IDS_SQL, SELECT_SECRET_SQL, SecretStore,
+    UPSERT_SECRET_SQL, VERIFY_KEY_SQL, decode_secret, invalid_key,
 };
 use crate::error::KeyRingError;
 
@@ -53,5 +53,14 @@ impl SecretStore for Mutex<Connection> {
     fn delete(&self, id: &str) -> Result<()> {
         lock_connection(self)?.execute(DELETE_SECRET_SQL, [id])?;
         Ok(())
+    }
+
+    fn ids(&self) -> Result<Vec<String>> {
+        let conn = lock_connection(self)?;
+        let mut stmt = conn.prepare(SELECT_IDS_SQL)?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
     }
 }

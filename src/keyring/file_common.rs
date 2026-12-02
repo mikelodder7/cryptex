@@ -81,7 +81,12 @@ pub(crate) const UPSERT_SECRET_SQL: &str = "INSERT INTO secrets(id, value) VALUE
     feature = "turso-encrypted-io"
 ))]
 pub(crate) const DELETE_SECRET_SQL: &str = "DELETE FROM secrets WHERE id = ?1";
-#[cfg(any(feature = "turso", feature = "turso-encrypted-io"))]
+#[cfg(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
 pub(crate) const SELECT_IDS_SQL: &str = "SELECT id FROM secrets ORDER BY id";
 
 #[cfg(any(
@@ -98,6 +103,8 @@ pub(crate) trait SecretStore {
     fn set(&self, id: &str, secret: &[u8]) -> Result<()>;
     /// Remove the secret stored under `id`, if any.
     fn delete(&self, id: &str) -> Result<()>;
+    /// Every id in the store, in order.
+    fn ids(&self) -> Result<Vec<String>>;
 }
 
 #[cfg(any(
@@ -149,6 +156,13 @@ macro_rules! file_keyring {
             }
         }
 
+        impl $keyring {
+            /// Every id in the keyring, in order.
+            pub fn keys(&self) -> $crate::Result<Vec<String>> {
+                $crate::file_common::SecretStore::ids(&self.$store)
+            }
+        }
+
         impl $crate::NewKeyRing for $keyring {
             fn new<S: AsRef<str>>(lock_key: S) -> $crate::Result<Self> {
                 let params = lock_key.as_ref().parse::<ConnectionParams>()?;
@@ -197,11 +211,15 @@ impl CipherParam for NoCipher {
 /// ```
 ///
 /// or with extra parameters. `memory` is Argon2's memory cost in KiB blocks.
+/// A `fips` build takes `iterations` for PBKDF2 instead of the Argon2 costs.
 ///
 /// ```
 /// use cryptex::file_common::ConnectionParams;
 ///
+/// # #[cfg(not(feature = "fips"))]
 /// let params = "password=1qaz2wsx3edc4rfv salt=0okm9ijn8uhb7ygv memory=32768 threads=3 parallel=2".parse::<ConnectionParams>().unwrap();
+/// # #[cfg(feature = "fips")]
+/// let params = "password=1qaz2wsx3edc4rfv salt=0okm9ijn8uhb7ygv iterations=700000".parse::<ConnectionParams>().unwrap();
 /// ```
 #[derive(Zeroize)]
 pub struct ConnectionParams<C: CipherParam = NoCipher> {
@@ -527,17 +545,17 @@ pub(crate) fn get_keyring_file(in_path: Option<PathBuf>, file_name: &str) -> Res
     let is_default = in_path.is_none();
     let mut path = match in_path {
         None => {
-            // WASI has no home directory, and `CARGO_MANIFEST_DIR` is the
-            // build machine's path, so keep the keyring next to the program.
+            // WASI has no home directory, so keep the keyring next to the
+            // program.
             #[cfg(target_os = "wasi")]
             let mut path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             #[cfg(not(target_os = "wasi"))]
-            let mut path = dirs::home_dir().unwrap_or_else(|| {
-                dirs::document_dir().unwrap_or_else(|| {
-                    dirs::data_local_dir()
-                        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
-                })
-            });
+            let mut path = dirs::home_dir()
+                .or_else(dirs::document_dir)
+                .or_else(dirs::data_local_dir)
+                .ok_or_else(|| KeyRingError::GeneralError {
+                    msg: "no home directory to keep the keyring in; pass a path".to_string(),
+                })?;
             path.push(format!(".{}", env!("CARGO_PKG_NAME")));
             path
         }
@@ -639,6 +657,37 @@ pub(crate) fn acquire_single_opener_lock(db_path: &Path) -> Result<File> {
             msg: format!("unable to lock keyring: {}", e),
         }),
     }
+}
+
+/// Make a rename inside `path`'s directory durable. Without this a crash
+/// soon after a successful rekey can bring back the old file.
+#[cfg(all(
+    unix,
+    any(
+        feature = "encrypted-vfs",
+        feature = "turso",
+        feature = "turso-encrypted-io"
+    )
+))]
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
+    match path.parent() {
+        Some(dir) => Ok(File::open(dir)?.sync_all()?),
+        None => Ok(()),
+    }
+}
+
+/// Windows cannot open a directory as a file to flush it; NTFS journals the
+/// rename itself.
+#[cfg(all(
+    not(unix),
+    any(
+        feature = "encrypted-vfs",
+        feature = "turso",
+        feature = "turso-encrypted-io"
+    )
+))]
+pub(crate) fn sync_parent_dir(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// `path` with `suffix` appended to its file name, e.g. `keyring.db3` + `-wal`.

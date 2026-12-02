@@ -8,15 +8,50 @@ use std::iter::once;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
 use crate::error::KeyRingError;
-use ::windows::Win32::Foundation::FILETIME;
+use ::windows::Win32::Foundation::{FILETIME, HLOCAL, LocalFree};
 use ::windows::Win32::Security::Credentials::{
     CRED_ENUMERATE_ALL_CREDENTIALS, CRED_ENUMERATE_FLAGS, CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE,
     CRED_TYPE_GENERIC, CREDENTIAL_ATTRIBUTEW, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree,
     CredReadW, CredWriteW,
 };
+use ::windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
 use ::windows::core::{PCWSTR, PWSTR};
 use std::collections::BTreeMap;
 use zeroize::Zeroize;
+
+/// Every DPAPI blob starts with its version (1) and the DPAPI provider GUID
+/// `{df9d8cd0-1501-11d1-8c7a-00c04fc297eb}`. Cryptex 2.x wrapped each secret
+/// in one before handing it to Credential Manager.
+const DPAPI_BLOB_PREFIX: [u8; 20] = [
+    0x01, 0x00, 0x00, 0x00, 0xd0, 0x8c, 0x9d, 0xdf, 0x01, 0x15, 0xd1, 0x11, 0x8c, 0x7a, 0x00, 0xc0,
+    0x4f, 0xc2, 0x97, 0xeb,
+];
+
+/// Unwrap a secret stored by cryptex 2.x, or `None` if `blob` is not a DPAPI
+/// blob this user can decrypt.
+fn unprotect_legacy(blob: &[u8]) -> Option<Vec<u8>> {
+    if !blob.starts_with(&DPAPI_BLOB_PREFIX) {
+        return None;
+    }
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(blob.len()).ok()?,
+        pbData: blob.as_ptr().cast_mut(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    // SAFETY: `in_blob` describes `blob`, which outlives the call and which
+    // CryptUnprotectData only reads. On success it allocates `out_blob`.
+    unsafe { CryptUnprotectData(&in_blob, None, None, None, None, 0, &mut out_blob) }.ok()?;
+    // SAFETY: on success `out_blob` holds `cbData` bytes we own until LocalFree.
+    let plain =
+        unsafe { std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize) };
+    let secret = plain.to_vec();
+    plain.zeroize();
+    unsafe { LocalFree(Some(HLOCAL(out_blob.pbData as _))) };
+    Some(secret)
+}
 
 pub struct WindowsOsKeyRing {
     service: String,
@@ -68,7 +103,16 @@ impl DynKeyRing for WindowsOsKeyRing {
             secret
         };
         unsafe { CredFree(pcredential as *const c_void) };
-        Ok(KeyRingSecret(secret))
+
+        let Some(plain) = unprotect_legacy(&secret) else {
+            return Ok(KeyRingSecret(secret));
+        };
+        let mut legacy = secret;
+        legacy.zeroize();
+        // Store it the 3.0 way so the next read skips DPAPI. If that write
+        // fails the secret is still correct, and the next read tries again.
+        let _ = DynKeyRing::set_secret(self, id, &plain);
+        Ok(KeyRingSecret(plain))
     }
 
     fn set_secret(&mut self, id: &str, secret: &[u8]) -> Result<()> {
@@ -242,4 +286,38 @@ unsafe fn get_credentials(
     }
     unsafe { CredFree(pcredentials as *const c_void) };
     Ok(found_credentials)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::windows::Win32::Security::Cryptography::CryptProtectData;
+
+    #[test]
+    fn plain_secrets_are_not_unwrapped() {
+        assert!(unprotect_legacy(b"plain secret").is_none());
+        assert!(unprotect_legacy(&DPAPI_BLOB_PREFIX).is_none());
+    }
+
+    #[test]
+    fn secrets_wrapped_by_2x_are_unwrapped() {
+        let secret = b"legacy secret";
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: secret.len() as u32,
+            pbData: secret.as_ptr().cast_mut(),
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        // The same call cryptex 2.x made before writing the credential.
+        unsafe { CryptProtectData(&in_blob, None, None, None, None, 0, &mut out_blob) }.unwrap();
+        let wrapped =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
+                .to_vec();
+        unsafe { LocalFree(Some(HLOCAL(out_blob.pbData as _))) };
+
+        assert!(wrapped.starts_with(&DPAPI_BLOB_PREFIX));
+        assert_eq!(unprotect_legacy(&wrapped).unwrap(), secret);
+    }
 }

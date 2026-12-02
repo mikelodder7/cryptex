@@ -14,6 +14,10 @@ use colored::Colorize;
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io",
 ))]
 use std::fs::File;
 
@@ -23,6 +27,10 @@ use std::fs::File;
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io",
 ))]
 use std::io::{self, IsTerminal, Read, Write};
 
@@ -32,6 +40,10 @@ use std::io::{self, IsTerminal, Read, Write};
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io",
 ))]
 use std::path::PathBuf;
 
@@ -41,6 +53,10 @@ use std::path::PathBuf;
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io",
 ))]
 use zeroize::Zeroize;
 
@@ -103,7 +119,12 @@ pub(crate) fn main() {
                 .short('k')
                 .value_name("TYPE")
                 .global(true)
-                .help("Keyring backend to use: 'os' (default) or 'yubihsm'"),
+                .help(
+                    "Keyring backend to use: 'os' (default), 'yubihsm', or a file keyring: \
+                     'sqlcipher', 'evfs', 'turso', 'turso-io'. File keyrings take their \
+                     directory as SERVICE ('default' for ~/.cryptex) and read the connection \
+                     string from CRYPTEX_CONNECTION, or prompt for the password.",
+                ),
         )
         .subcommand(
             Command::new("get")
@@ -170,6 +191,26 @@ pub(crate) fn main() {
                 ),
         )
         .subcommand(
+            Command::new("migrate")
+                .about(
+                    "Copy the secrets from a cryptex 2.x 'evfs' or 'turso-io' keyring file into \
+                     a 3.x keyring. The 2.x connection string comes from \
+                     CRYPTEX_V2_CONNECTION, or a prompt.",
+                )
+                .arg(
+                    Arg::new("SERVICE")
+                        .help("Directory of the new 3.x keyring ('default' for ~/.cryptex)")
+                        .required(true)
+                        .index(1),
+                )
+                .arg(
+                    Arg::new("OLD_FILE")
+                        .help("The 2.x keyring file, e.g. ~/.cryptex/keyring.db3")
+                        .required(true)
+                        .index(2),
+                ),
+        )
+        .subcommand(
             Command::new("list")
                 .about("List secret IDs. For 'os': lists all. For 'yubihsm': requires a connection string.")
                 .arg(
@@ -201,8 +242,9 @@ fn dispatch(matches: &ArgMatches) {
             );
         }
         "os" => dispatch_os(matches),
+        "sqlcipher" | "evfs" | "turso" | "turso-io" => dispatch_file(keyring_type, matches),
         other => die::<()>(&format!(
-            "Unknown keyring type '{}'. Valid options: os, yubihsm",
+            "Unknown keyring type '{}'. Valid options: os, yubihsm, sqlcipher, evfs, turso, turso-io",
             other
         )),
     }
@@ -416,6 +458,261 @@ fn yubihsm_list(matches: &ArgMatches) {
     }
 }
 
+// ── File keyring dispatch ─────────────────────────────────────────────────────
+
+/// A file keyring the CLI can drive, whichever backend it is.
+#[cfg(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
+trait FileKeyring: cryptex::DynKeyRing {
+    fn ids(&self) -> cryptex::Result<Vec<String>>;
+}
+
+#[cfg(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
+macro_rules! file_keyring_cli {
+    ($($feature:literal => $keyring:ty),* $(,)?) => {$(
+        #[cfg(feature = $feature)]
+        impl FileKeyring for $keyring {
+            fn ids(&self) -> cryptex::Result<Vec<String>> {
+                self.keys()
+            }
+        }
+    )*};
+}
+
+#[cfg(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
+file_keyring_cli!(
+    "file" => cryptex::sqlcipher::SqlCipherKeyring,
+    "encrypted-vfs" => cryptex::encrypted_vfs::EncryptedVfsKeyring,
+    "turso" => cryptex::turso::TursoKeyring,
+    "turso-encrypted-io" => cryptex::turso_encrypted_io::TursoEncryptedIoKeyring,
+);
+
+#[cfg(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
+fn dispatch_file(kind: &str, matches: &ArgMatches) {
+    if let Some(m) = matches.subcommand_matches("get") {
+        let mut keyring = file_open(kind, m);
+        let id = get_id(m, true);
+        let secret = keyring
+            .get_secret(&id)
+            .unwrap_or_else(|e| die(&e.to_string()));
+        io::stdout().write_all(secret.as_slice()).unwrap();
+        io::stdout().flush().unwrap();
+    } else if let Some(m) = matches.subcommand_matches("set") {
+        let mut keyring = file_open(kind, m);
+        let id = m.get_one::<String>("ID").map(|s| s.as_str()).unwrap();
+        let mut secret = read_input(m, "SECRET", true);
+        keyring
+            .set_secret(id, &secret)
+            .unwrap_or_else(|e| die::<()>(&format!("Failed: {}", e)));
+        secret.zeroize();
+        println!("{}", "Success".green());
+    } else if let Some(m) = matches.subcommand_matches("delete") {
+        let mut keyring = file_open(kind, m);
+        let id = get_id(m, true);
+        keyring
+            .delete_secret(&id)
+            .unwrap_or_else(|e| die::<()>(&e.to_string()));
+        println!("{}", "Success".green());
+    } else if let Some(m) = matches.subcommand_matches("list") {
+        if m.get_one::<String>("SERVICE").is_none() {
+            die::<()>("A file keyring needs its directory as SERVICE ('default' for ~/.cryptex)");
+        }
+        for id in file_open(kind, m)
+            .ids()
+            .unwrap_or_else(|e| die(&e.to_string()))
+        {
+            println!("{}", id);
+        }
+    } else if let Some(m) = matches.subcommand_matches("migrate") {
+        file_migrate(kind, m);
+    } else if matches.subcommand_matches("peek").is_some() {
+        die::<()>("The 'peek' command is only for OS keyrings.");
+    } else {
+        die::<()>("Please specify a command: get | set | delete | list | migrate");
+    }
+}
+
+#[cfg(not(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+)))]
+fn dispatch_file(kind: &str, _matches: &ArgMatches) {
+    die::<()>(&format!(
+        "The '{}' keyring is not compiled in. Enable its cargo feature.",
+        kind
+    ));
+}
+
+#[cfg(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
+fn boxed<K: FileKeyring + 'static>(keyring: K) -> Box<dyn FileKeyring> {
+    Box::new(keyring)
+}
+
+/// The keyring directory from SERVICE; `default` means ~/.cryptex.
+#[cfg(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
+fn file_dir(matches: &ArgMatches) -> Option<PathBuf> {
+    match matches.get_one::<String>("SERVICE").map(|s| s.as_str()) {
+        None | Some("default") => None,
+        Some(dir) => Some(PathBuf::from(dir)),
+    }
+}
+
+/// Connection parameters from `env`, or from prompts. Secrets never come
+/// from the command line, where other users could read them.
+#[cfg(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
+fn connection<C: cryptex::file_common::CipherParam>(
+    env: &str,
+    needs_salt: bool,
+) -> cryptex::file_common::ConnectionParams<C> {
+    if let Ok(mut conn) = std::env::var(env) {
+        let params = conn
+            .parse()
+            .unwrap_or_else(|e: cryptex::error::KeyRingError| {
+                die(&format!("Invalid {}: {}", env, e))
+            });
+        conn.zeroize();
+        return params;
+    }
+    let mut params = cryptex::file_common::ConnectionParams::<C>::default();
+    let mut password = rpassword::prompt_password("Keyring password: ")
+        .unwrap_or_else(|e| die(&format!("Unable to read the password: {}", e)));
+    params.password(password.as_bytes());
+    password.zeroize();
+    if needs_salt {
+        let salt = rpassword::prompt_password("Keyring salt: ")
+            .unwrap_or_else(|e| die(&format!("Unable to read the salt: {}", e)));
+        params.salt(salt.as_bytes());
+    }
+    params
+}
+
+#[cfg(any(
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io"
+))]
+fn file_open(kind: &str, matches: &ArgMatches) -> Box<dyn FileKeyring> {
+    let dir = file_dir(matches);
+    let opened: Option<cryptex::Result<Box<dyn FileKeyring>>> = match kind {
+        #[cfg(feature = "file")]
+        "sqlcipher" => Some(
+            cryptex::sqlcipher::SqlCipherKeyring::with_params(
+                &connection("CRYPTEX_CONNECTION", true),
+                dir,
+            )
+            .map(boxed),
+        ),
+        #[cfg(feature = "encrypted-vfs")]
+        "evfs" => Some(
+            cryptex::encrypted_vfs::EncryptedVfsKeyring::with_params(
+                &connection("CRYPTEX_CONNECTION", false),
+                dir,
+            )
+            .map(boxed),
+        ),
+        #[cfg(feature = "turso")]
+        "turso" => Some(
+            cryptex::turso::TursoKeyring::with_params(&connection("CRYPTEX_CONNECTION", true), dir)
+                .map(boxed),
+        ),
+        #[cfg(feature = "turso-encrypted-io")]
+        "turso-io" => Some(
+            cryptex::turso_encrypted_io::TursoEncryptedIoKeyring::with_params(
+                &connection("CRYPTEX_CONNECTION", false),
+                dir,
+            )
+            .map(boxed),
+        ),
+        _ => None,
+    };
+    match opened {
+        Some(Ok(keyring)) => keyring,
+        Some(Err(e)) => die(&format!("Unable to open the {} keyring: {}", kind, e)),
+        None => die(&format!(
+            "The '{}' keyring is not compiled in. Enable its cargo feature.",
+            kind
+        )),
+    }
+}
+
+/// Reading a 2.x file needs SQLite, so the encrypted VFS feature, and
+/// Argon2, so a non-fips build.
+#[cfg(all(feature = "encrypted-vfs", not(feature = "fips")))]
+fn file_migrate(kind: &str, matches: &ArgMatches) {
+    if kind != "evfs" && kind != "turso-io" {
+        die::<()>("Only 'evfs' and 'turso-io' keyrings changed format in 3.0.");
+    }
+    let old_file = PathBuf::from(matches.get_one::<String>("OLD_FILE").unwrap());
+    let old: cryptex::migrate::V2ConnectionParams =
+        if std::env::var_os("CRYPTEX_V2_CONNECTION").is_some() {
+            connection("CRYPTEX_V2_CONNECTION", true)
+        } else {
+            let mut conn = rpassword::prompt_password("2.x connection string: ")
+                .unwrap_or_else(|e| die(&format!("Unable to read it: {}", e)));
+            let params = conn
+                .parse()
+                .unwrap_or_else(|e: cryptex::error::KeyRingError| {
+                    die(&format!("Invalid 2.x connection string: {}", e))
+                });
+            conn.zeroize();
+            params
+        };
+    let mut keyring = file_open(kind, matches);
+    let moved = cryptex::migrate::migrate_v2(&old_file, &old, &mut *keyring)
+        .unwrap_or_else(|e| die(&format!("Migration failed: {}", e)));
+    println!("{}", format!("Moved {} secrets", moved).green());
+}
+
+#[cfg(all(
+    any(
+        feature = "file",
+        feature = "encrypted-vfs",
+        feature = "turso",
+        feature = "turso-encrypted-io"
+    ),
+    not(all(feature = "encrypted-vfs", not(feature = "fips")))
+))]
+fn file_migrate(_kind: &str, _matches: &ArgMatches) {
+    die::<()>("Migration needs the 'encrypted-vfs' feature and a non-fips build.");
+}
+
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
 #[cfg(any(
@@ -424,6 +721,10 @@ fn yubihsm_list(matches: &ArgMatches) {
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io",
 ))]
 fn get_id(matches: &ArgMatches, read_stdin: bool) -> String {
     let bytes = read_input(matches, "ID", read_stdin);
@@ -436,6 +737,10 @@ fn get_id(matches: &ArgMatches, read_stdin: bool) -> String {
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io",
 ))]
 fn read_input(matches: &ArgMatches, name: &str, read_stdin: bool) -> Vec<u8> {
     match matches.get_one::<String>(name).map(|s| s.as_str()) {
@@ -470,6 +775,10 @@ fn read_input(matches: &ArgMatches, name: &str, read_stdin: bool) -> Vec<u8> {
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io",
 ))]
 fn read_stream<R: Read>(f: &mut R) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -490,6 +799,10 @@ fn read_stream<R: Read>(f: &mut R) -> Vec<u8> {
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "file",
+    feature = "encrypted-vfs",
+    feature = "turso",
+    feature = "turso-encrypted-io",
 ))]
 fn get_file(name: &str) -> Option<PathBuf> {
     let mut file = PathBuf::from(name);

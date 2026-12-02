@@ -294,7 +294,7 @@ impl TursoKeyring {
 
     /// Every id in the keyring, in order.
     pub fn keys(&self) -> Result<Vec<String>> {
-        self.file().ids()
+        file_common::SecretStore::ids(self.file())
     }
 
     /// Re-encrypt the keyring with a new key (and optionally a different cipher).

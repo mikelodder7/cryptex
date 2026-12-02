@@ -505,10 +505,10 @@ provider=vault addr=https://vault.example.com:8200 token=hvs.xxx key_id=my-hmac-
 3.0 changes how the OS keyrings and the encrypted VFS and Turso encrypted IO keyrings store
 secrets:
 
-- **Windows:** secrets go straight into Credential Manager, which already encrypts them with your login. 2.x also wrapped them in a second DPAPI layer, so 3.0 can't read a 2.x secret correctly: `get` returns the DPAPI blob, not the secret. Read your secrets with 2.x, then write them again with 3.0. Secrets are now stored with `CRED_PERSIST_LOCAL_MACHINE`, so they no longer roam with a domain profile.
+- **Windows:** secrets go straight into Credential Manager, which already encrypts them with your login. 2.x also wrapped them in a second DPAPI layer; 3.0 recognises those, unwraps them on the first `get` and stores them again without the wrapper. Secrets are now stored with `CRED_PERSIST_LOCAL_MACHINE`, so they no longer roam with a domain profile.
 - **macOS:** `set` and `delete` now make one keychain call instead of a lookup followed by a write, so the keychain checks access once. Existing items are read as before. An unsigned build is still asked for access after each rebuild, because macOS ties "Always Allow" to the binary's signature.
 - **Linux:** new items are tagged `application=cryptex` instead of `lox`. Items with the old tag are still read and deleted, and `set` replaces them.
-- **Encrypted VFS and Turso encrypted IO:** the file format changed. Files now start with a header, pages carry a 24-byte nonce slot and XChaCha20-Poly1305 replaces ChaCha20-Poly1305, so 3.0 cannot open a 2.x keyring file. Copy the secrets out with 2.x and into a new 3.0 keyring. Use `cipher=xchacha20poly1305` where you used `cipher=chacha20poly1305`. SQLCipher and native Turso files are unchanged.
+- **Encrypted VFS and Turso encrypted IO:** the file format changed. Files now start with a header, pages carry a 24-byte nonce slot and XChaCha20-Poly1305 replaces ChaCha20-Poly1305, so 3.0 cannot open a 2.x keyring file. Move the secrets into a new keyring with `cryptex::migrate::migrate_v2` or `cryptex -k evfs migrate` (see [File keyrings from the command line](#file-keyrings-from-the-command-line)); a Turso keyring must have been closed cleanly so its WAL is empty. Use `cipher=xchacha20poly1305` where you used `cipher=chacha20poly1305`. SQLCipher and native Turso files are unchanged.
 
 ## Using as a library
 
@@ -549,6 +549,27 @@ Secrets can be retrieved, stored, or deleted.
 
 When secrets are stored, care should be given to not pass the value over the command line as it could be stored in the command line history.
 For this reason, either put the value in a file or *Cryptex* will read it from STDIN. After *Cryptex* stores the secret, Cryptex will securely wipe it from memory.
+
+### File keyrings from the command line
+
+`--keyring` also takes `sqlcipher`, `evfs`, `turso` and `turso-io`, when the matching feature is
+compiled in. For these the SERVICE argument is the keyring's directory, or `default` for
+`~/.cryptex`. The connection string is read from `CRYPTEX_CONNECTION`; without it *Cryptex* prompts
+for the password (and the salt, for `sqlcipher` and `turso`). It is never taken from the command
+line, where other users could see it.
+
+```bash
+cryptex -k evfs set ~/.my-keyring aws-key ./aws-key.txt
+cryptex -k evfs get ~/.my-keyring aws-key
+cryptex -k evfs list ~/.my-keyring
+```
+
+`migrate` copies the secrets of a 2.x `evfs` or `turso-io` keyring file into a 3.x keyring. The
+2.x connection string is read from `CRYPTEX_V2_CONNECTION`, or prompted for:
+
+```bash
+cryptex -k evfs migrate ~/.my-keyring-3 ~/.cryptex/keyring.db3
+```
 
 ## Caveat
 

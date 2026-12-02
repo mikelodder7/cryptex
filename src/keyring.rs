@@ -32,6 +32,8 @@ pub mod linux;
 pub mod macos;
 #[cfg(feature = "memory")]
 pub mod memory;
+#[cfg(all(feature = "encrypted-vfs", not(feature = "fips")))]
+pub mod migrate;
 #[cfg(feature = "turso-opfs")]
 pub mod opfs;
 #[cfg(any(feature = "encrypted-vfs", feature = "turso-encrypted-io"))]

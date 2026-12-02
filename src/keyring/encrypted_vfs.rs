@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroizing;
 
 use super::file_common::{
-    acquire_single_opener_lock, file_keyring, get_keyring_file, private_open_options,
+    acquire_single_opener_lock, file_keyring, get_keyring_file, private_open_options, sibling_path,
+    sync_parent_dir,
 };
 use super::page_cipher::{ActiveCipher, LOGICAL_PAGE_SIZE, PageFile, logical_size, truncate};
 use super::page_header::{HEADER_SIZE, open_or_create};
@@ -295,6 +296,18 @@ impl EncryptedVfsKeyring {
         // rename over an open file).
         *conn = Connection::open_in_memory()?;
 
+        // A clean close deletes the rollback journal. One that is still here
+        // is from an interrupted write, and SQLite would replay it onto the
+        // rekeyed file under the wrong key.
+        if sibling_path(&self.db_path, "-journal").exists() {
+            let _ = fs::remove_file(&tmp_path);
+            *conn = open_connection(&self.db_path, &self.vfs_name)?;
+            return Err(KeyRingError::GeneralError {
+                msg: "the keyring has an unfinished write; reopen it and try the rekey again"
+                    .to_string(),
+            });
+        }
+
         if let Err(e) = fs::rename(&tmp_path, &self.db_path) {
             let _ = fs::remove_file(&tmp_path);
             *conn = open_connection(&self.db_path, &self.vfs_name)?;
@@ -303,6 +316,7 @@ impl EncryptedVfsKeyring {
             });
         }
 
+        sync_parent_dir(&self.db_path)?;
         self.vfs.rotate(new_cipher)?;
         *conn = open_connection(&self.db_path, &self.vfs_name)?;
 
@@ -493,6 +507,25 @@ mod tests {
         drop(kr);
         let pw = params("password=not_the_key");
         assert!(EncryptedVfsKeyring::with_params(&pw, dir.keyring_dir()).is_err());
+    }
+
+    #[test]
+    fn rekey_refuses_to_run_over_a_leftover_journal() {
+        let dir = TestDir::new(".test-evfs-rekey-journal");
+        let p = params("password=journal_test");
+        let mut kr = EncryptedVfsKeyring::with_params(&p, dir.keyring_dir()).unwrap();
+        kr.set_secret("k", b"v").unwrap();
+        // An empty journal is not replayed, so the keyring stays usable.
+        let journal = dir.join(format!("{}-journal", super::KEYRING_FILE));
+        File::create(&journal).unwrap();
+
+        let err = kr.rekey(&params("password=new_journal_test")).unwrap_err();
+        assert!(err.to_string().contains("unfinished write"), "{err}");
+        assert_eq!(kr.get_secret("k").unwrap().0, b"v");
+
+        std::fs::remove_file(&journal).unwrap();
+        kr.rekey(&params("password=new_journal_test")).unwrap();
+        assert_eq!(kr.get_secret("k").unwrap().0, b"v");
     }
 
     #[test]

@@ -70,9 +70,9 @@ js = [
     "dep:wasm-bindgen-futures",
     "dep:js-sys",
 ]
-encrypted-vfs = ["dep:argon2", "dep:dirs", "dep:rusqlite", "rusqlite/bundled", "dep:chacha20poly1305", "dep:aes-gcm", "dep:sqlite-plugin", "dep:getrandom", "dep:sha2"]
-turso = ["dep:argon2", "dep:dirs", "dep:turso", "dep:bindgen", "dep:js-sys", "dep:wasm-bindgen"]
-turso-encrypted-io = ["dep:argon2", "dep:dirs", "dep:turso", "dep:bindgen", "dep:chacha20poly1305", "dep:aes-gcm", "dep:getrandom", "dep:sha2"]
+encrypted-vfs = ["dep:argon2", "dep:dirs", "dep:rusqlite", "rusqlite/bundled", "rusqlite/serialize", "dep:chacha20poly1305", "dep:aes-gcm", "dep:sqlite-plugin", "dep:getrandom", "dep:sha2"]
+turso = ["dep:argon2", "dep:dirs", "dep:turso", "dep:bindgen", "dep:js-sys", "dep:wasm-bindgen", "dep:turso_core", "dep:turso_ext", "dep:turso_macros", "dep:turso_parser", "dep:turso_sdk_kit", "dep:turso_sdk_kit_macros", "dep:turso_sqlite"]
+turso-encrypted-io = ["dep:argon2", "dep:dirs", "dep:turso", "dep:bindgen", "dep:chacha20poly1305", "dep:aes-gcm", "dep:getrandom", "dep:sha2", "dep:turso_core", "dep:turso_ext", "dep:turso_macros", "dep:turso_parser", "dep:turso_sdk_kit", "dep:turso_sdk_kit_macros", "dep:turso_sqlite"]
 # Restricts every keyring to FIPS-approved algorithms: AES-256-GCM and
 # PBKDF2-HMAC-SHA256. The algorithms are approved; the implementations are
 # RustCrypto, not a CMVP-validated module.
@@ -101,7 +101,7 @@ sha2 = { version = "0.11", optional = true }
 sqlite-plugin = { version = "0.11", optional = true }
 subtle = "2"
 # Pre-release pinned exactly: page encryption and custom IO are only exposed here.
-turso = { version = "=0.9.0-pre.6", default-features = false, optional = true }
+turso = { version = "=0.9.0-pre.7", default-features = false, optional = true }
 whoami = "2.1.2"
 yubihsm = { version = "0.42", default-features = false, optional = true }
 zeroize = { version = "1.9.0", features = ["zeroize_derive"] }
@@ -147,7 +147,7 @@ web-sys = { version = "0.3", optional = true, features = [
 # Turso's native page encryption on wasm must use its pure-Rust ciphers;
 # the native `aegis` build links C.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.turso]
-version = "=0.9.0-pre.6"
+version = "=0.9.0-pre.7"
 default-features = false
 features = ["pure-rust-crypto"]
 optional = true
@@ -170,12 +170,13 @@ core-foundation = { version = "0.10", optional = true }
 core-foundation-sys = { version = "0.8.7", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-secret-service = { version = "5", features = ["rt-tokio-crypto-rust"], optional = true }
+secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
 ], optional = true }
 
 [build-dependencies]
@@ -183,3 +184,13 @@ windows = { version = "0.62", features = [
 # bindgen 0.69 enables clang-sys `runtime`, which breaks sqlite-plugin's bindgen
 # 0.72 unless it also loads libclang at runtime. Drop once upstream aligns.
 bindgen = { version = "0.72", default-features = false, features = ["runtime"], optional = true }
+# Never compiled either. `turso = "=0.9.0-pre.7"` still lets its own turso_*
+# crates float to later pre-releases, and pre.7 no longer builds against it.
+# Pin the whole family until the turso pin moves.
+turso_core = { version = "=0.9.0-pre.7", optional = true }
+turso_ext = { version = "=0.9.0-pre.7", optional = true }
+turso_macros = { version = "=0.9.0-pre.7", optional = true }
+turso_parser = { version = "=0.9.0-pre.7", optional = true }
+turso_sdk_kit = { version = "=0.9.0-pre.7", optional = true }
+turso_sdk_kit_macros = { version = "=0.9.0-pre.7", optional = true }
+turso_sqlite = { version = "=0.9.0-pre.7", optional = true }

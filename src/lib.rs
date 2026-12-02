@@ -55,6 +55,12 @@ pub use keyring::linux;
 pub use keyring::macos;
 #[cfg(feature = "memory")]
 pub use keyring::memory;
+#[cfg(all(feature = "encrypted-vfs", not(feature = "fips")))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "encrypted-vfs", not(feature = "fips"))))
+)]
+pub use keyring::migrate;
 #[cfg(feature = "web-storage")]
 pub use keyring::web_storage;
 

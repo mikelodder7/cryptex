@@ -98,8 +98,9 @@ impl From<LinuxOsError> for KeyRingError {
             LinuxOsError::Crypto(_)
             | LinuxOsError::Zbus(_)
             | LinuxOsError::ZbusFdo(_)
-            | LinuxOsError::Zvariant(_)
-            | LinuxOsError::Prompt => KeyRingError::GeneralError {
+            | LinuxOsError::Prompt
+            | LinuxOsError::PromptDisconnected
+            | LinuxOsError::Unavailable => KeyRingError::GeneralError {
                 msg: format!("{:?}", e.to_string()),
             },
             LinuxOsError::Locked => KeyRingError::AccessDenied {

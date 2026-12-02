@@ -50,6 +50,7 @@ jobs:
         run: sudo apt-get install -y libclang-dev libusb-1.0-0-dev
       - run: cargo clippy --no-default-features --features encrypted-vfs -- -D warnings
       - run: cargo clippy --all-targets --features "file,serde,encrypted-vfs,memory,turso,turso-encrypted-io,yubihsm-usb,yubihsm-http" -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features "file,encrypted-vfs,memory,turso,turso-encrypted-io,fips" -- -D warnings
 
   clippy-macos:
     runs-on: macos-latest
@@ -67,6 +68,7 @@ jobs:
           brew install llvm
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> $GITHUB_ENV
       - run: cargo clippy --no-default-features --features encrypted-vfs -- -D warnings
+      - run: cargo clippy --no-default-features --features "encrypted-vfs,fips" -- -D warnings
 
   clippy-windows:
     runs-on: windows-latest
@@ -84,6 +86,7 @@ jobs:
       - run: cargo clippy --no-default-features --features file -- -D warnings
       - run: cargo clippy --no-default-features --features "windows-credentials,file" -- -D warnings
       - run: cargo clippy --no-default-features --features encrypted-vfs -- -D warnings
+      - run: cargo clippy --no-default-features --features "encrypted-vfs,fips" -- -D warnings
 
   wasm:
     runs-on: ubuntu-latest
@@ -105,6 +108,7 @@ jobs:
           cargo clippy --target wasm32-unknown-unknown --no-default-features --features "turso,turso-encrypted-io" -- -D warnings
           cargo clippy --target wasm32-unknown-unknown --no-default-features --features memory -- -D warnings
           cargo clippy --target wasm32-unknown-unknown --no-default-features --features "turso,turso-opfs,indexeddb,web-storage,js" -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown --no-default-features --features "turso,turso-opfs,indexeddb,web-storage,js,fips" -- -D warnings
           RUSTFLAGS="-D warnings" cargo check --target wasm32-wasip1 --no-default-features --features "turso,memory"
           RUSTFLAGS="-D warnings" cargo check --target wasm32-wasip2 --no-default-features --features "turso,memory"
       - name: Install wasm-pack
@@ -160,6 +164,7 @@ jobs:
         run: sudo apt-get install -y libclang-dev libusb-1.0-0-dev
       - run: cargo doc --no-default-features --features encrypted-vfs
       - run: cargo doc --no-deps --features "file,serde,encrypted-vfs,memory,turso,turso-encrypted-io,yubihsm-usb,yubihsm-http"
+      - run: cargo doc --no-deps --no-default-features --features "file,encrypted-vfs,memory,turso,turso-encrypted-io,fips"
 
   doc-macos:
     runs-on: macos-latest
@@ -202,6 +207,8 @@ jobs:
             cache-key: linux-secret-service-file
           - features: encrypted-vfs
             cache-key: encrypted-vfs
+          - features: "file,encrypted-vfs,memory,turso,turso-encrypted-io,fips"
+            cache-key: fips
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -216,7 +223,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-${{ matrix.cache-key }}-
       - name: Install native dependencies for encrypted-vfs and YubiHSM
-        if: matrix.cache-key == 'encrypted-vfs'
+        if: matrix.cache-key == 'encrypted-vfs' || matrix.cache-key == 'fips'
         run: sudo apt-get install -y libclang-dev libusb-1.0-0-dev
       - name: Build
         run: cargo build --no-default-features --features "${{ matrix.features }}"
@@ -242,6 +249,8 @@ jobs:
             cache-key: macos-keychain-file
           - features: encrypted-vfs
             cache-key: encrypted-vfs
+          - features: "encrypted-vfs,fips"
+            cache-key: encrypted-vfs-fips
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -256,7 +265,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-${{ matrix.cache-key }}-
       - name: Install LLVM and set LIBCLANG_PATH for encrypted-vfs
-        if: matrix.cache-key == 'encrypted-vfs'
+        if: startsWith(matrix.cache-key, 'encrypted-vfs')
         run: |
           brew install llvm
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> $GITHUB_ENV
@@ -278,6 +287,8 @@ jobs:
             cache-key: windows-credentials-file
           - features: encrypted-vfs
             cache-key: encrypted-vfs
+          - features: "encrypted-vfs,fips"
+            cache-key: encrypted-vfs-fips
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

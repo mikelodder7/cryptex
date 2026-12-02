@@ -25,7 +25,7 @@ use std::thread::{self, Thread};
 use super::file_common::{
     CREATE_SECRETS_SQL, DELETE_SECRET_SQL, SELECT_IDS_SQL, SELECT_SECRET_SQL, SecretStore,
     UPSERT_SECRET_SQL, VERIFY_KEY_SQL, acquire_single_opener_lock, create_private_file,
-    decode_secret, get_keyring_file, invalid_key, sibling_path,
+    decode_secret, get_keyring_file, invalid_key, sibling_path, sync_parent_dir,
 };
 use crate::error::KeyRingError;
 use zeroize::Zeroizing;
@@ -256,6 +256,7 @@ impl TursoFile {
     }
 
     /// Copy every secret into another keyring's store.
+    #[cfg(feature = "turso")]
     pub(crate) fn copy_into(&self, dst: &TursoFile) -> Result<()> {
         self.store.copy_into(&dst.store)
     }
@@ -311,19 +312,13 @@ impl TursoFile {
         fs::rename(&tmp_path, &db_path).map_err(|e| KeyRingError::GeneralError {
             msg: format!("unable to replace keyring file: {}", e),
         })?;
+        sync_parent_dir(&db_path)?;
 
         let store = TursoStore::open(builder(path_str(&db_path)?)?)?;
         Ok(Self {
             store,
             storage: Storage::File { db_path, _lock },
         })
-    }
-}
-
-impl TursoFile {
-    /// Every id in the keyring, in order.
-    pub(crate) fn ids(&self) -> Result<Vec<String>> {
-        self.store.ids()
     }
 }
 
@@ -338,6 +333,10 @@ impl SecretStore for TursoFile {
 
     fn delete(&self, id: &str) -> Result<()> {
         self.store.delete(id)
+    }
+
+    fn ids(&self) -> Result<Vec<String>> {
+        self.store.ids()
     }
 }
 
