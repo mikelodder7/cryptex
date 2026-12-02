@@ -104,7 +104,7 @@ use cryptex::linux::LinuxOsKeyRing as OsKeyRing;
 #[cfg(all(target_os = "windows", feature = "windows-credentials"))]
 use cryptex::windows::WindowsOsKeyRing as OsKeyRing;
 
-// ── YubiHSM ───────────────────────────────────────────────────────────────────
+// ── YubiHSM and Nitrokey ──────────────────────────────────────────────────────
 
 #[cfg(any(
     feature = "yubihsm-usb",
@@ -150,7 +150,7 @@ pub(crate) fn main() {
                 .about("Retrieve a secret by ID")
                 .arg(
                     Arg::new("SERVICE")
-                        .help("Service name (OS) or connection string (yubihsm)")
+                        .help("Service name (os), keyring directory (file keyrings) or connection string (yubihsm, nitrokey)")
                         .required(true)
                         .index(1),
                 )
@@ -166,7 +166,7 @@ pub(crate) fn main() {
                 .about("Save a secret by ID")
                 .arg(
                     Arg::new("SERVICE")
-                        .help("Service name (OS) or connection string (yubihsm)")
+                        .help("Service name (os), keyring directory (file keyrings) or connection string (yubihsm, nitrokey)")
                         .required(true)
                         .index(1),
                 )
@@ -188,7 +188,7 @@ pub(crate) fn main() {
                 .about("Delete a secret by ID")
                 .arg(
                     Arg::new("SERVICE")
-                        .help("Service name (OS) or connection string (yubihsm)")
+                        .help("Service name (os), keyring directory (file keyrings) or connection string (yubihsm, nitrokey)")
                         .required(true)
                         .index(1),
                 )
@@ -244,10 +244,10 @@ pub(crate) fn main() {
         )
         .subcommand(
             Command::new("list")
-                .about("List secret IDs. For 'os': lists all. For 'yubihsm': requires a connection string.")
+                .about("List secret IDs. For 'os': lists all. For 'yubihsm' and 'nitrokey': requires a connection string. For file keyrings: requires the keyring directory.")
                 .arg(
                     Arg::new("SERVICE")
-                        .help("Connection string (required for 'yubihsm')")
+                        .help("Connection string ('yubihsm', 'nitrokey') or keyring directory (file keyrings)")
                         .required(false)
                         .index(1),
                 ),

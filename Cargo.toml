@@ -3,8 +3,8 @@ name = "cryptex"
 authors = ["Michael Lodder <redmike7@gmail.com>"]
 categories = []
 description = """
-Cryptex uses system keyrings to store and retrieve secrets
-or a local file
+Store and retrieve secrets in OS keyrings, encrypted SQLite or Turso files,
+in-memory and browser keyrings, or under a YubiHSM 2 or Nitrokey 3
 """
 documentation = "https://docs.rs/cryptex/"
 edition = "2024"
@@ -28,6 +28,7 @@ features = [
     "turso-encrypted-io",
     "yubihsm-usb",
     "yubihsm-http",
+    "nitrokey",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 
@@ -104,7 +105,7 @@ sha2 = { version = "0.11", optional = true }
 sqlite-plugin = { version = "0.11", optional = true }
 subtle = "2"
 # Pre-release pinned exactly: page encryption and custom IO are only exposed here.
-turso = { version = "=0.9.0-pre.7", default-features = false, optional = true }
+turso = { version = "=0.9.0-pre.8", default-features = false, optional = true }
 whoami = "2.1.2"
 yubihsm = { version = "0.42", default-features = false, optional = true }
 zeroize = { version = "1.9.0", features = ["zeroize_derive"] }
@@ -150,7 +151,7 @@ web-sys = { version = "0.3", optional = true, features = [
 # Turso's native page encryption on wasm must use its pure-Rust ciphers;
 # the native `aegis` build links C.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.turso]
-version = "=0.9.0-pre.7"
+version = "=0.9.0-pre.8"
 default-features = false
 features = ["pure-rust-crypto"]
 optional = true
@@ -187,13 +188,13 @@ windows = { version = "0.101", features = [
 # bindgen 0.69 enables clang-sys `runtime`, which breaks sqlite-plugin's bindgen
 # 0.72 unless it also loads libclang at runtime. Drop once upstream aligns.
 bindgen = { version = "0.72", default-features = false, features = ["runtime"], optional = true }
-# Never compiled either. `turso = "=0.9.0-pre.7"` still lets its own turso_*
-# crates float to later pre-releases, and pre.7 no longer builds against it.
-# Pin the whole family until the turso pin moves.
-turso_core = { version = "=0.9.0-pre.7", optional = true }
-turso_ext = { version = "=0.9.0-pre.7", optional = true }
-turso_macros = { version = "=0.9.0-pre.7", optional = true }
-turso_parser = { version = "=0.9.0-pre.7", optional = true }
-turso_sdk_kit = { version = "=0.9.0-pre.7", optional = true }
-turso_sdk_kit_macros = { version = "=0.9.0-pre.7", optional = true }
-turso_sqlite = { version = "=0.9.0-pre.7", optional = true }
+# Never compiled either. A pre-release requirement like `turso = "=0.9.0-pre.N"`
+# still lets turso's own turso_* crates float to a later pre-release, which can
+# stop it building. Pin the whole family to the same version as turso.
+turso_core = { version = "=0.9.0-pre.8", optional = true }
+turso_ext = { version = "=0.9.0-pre.8", optional = true }
+turso_macros = { version = "=0.9.0-pre.8", optional = true }
+turso_parser = { version = "=0.9.0-pre.8", optional = true }
+turso_sdk_kit = { version = "=0.9.0-pre.8", optional = true }
+turso_sdk_kit_macros = { version = "=0.9.0-pre.8", optional = true }
+turso_sqlite = { version = "=0.9.0-pre.8", optional = true }

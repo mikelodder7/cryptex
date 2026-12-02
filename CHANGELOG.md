@@ -18,7 +18,7 @@
   deleted and replaced.
 - A file keyring with no home directory to live in is now an error, instead of falling back to
   the directory the crate was built in.
-- `secret-service` 6 and `windows` 0.101.
+- `secret-service` 6, `windows` 0.101 and Turso `0.9.0-pre.8`.
 
 ### Added
 
@@ -30,6 +30,7 @@
 - The `nitrokey` feature: a keyring keyed by a Nitrokey 3, or any FIDO2 key, through
   `hmac-secret`, with `cryptex -k nitrokey setup|get|set|delete|list`. Adds `ctap-hid-fido2`.
 - `keys()` on every file keyring.
+- The `file_keyring` and `nitrokey` examples.
 - Crate-level documentation, docs on every public item, and `missing_docs` enforced.
 
 ### Security
@@ -44,6 +45,7 @@
 - Only `~/.cryptex`, or a folder cryptex creates, is restricted to 0700. SQLCipher and Turso
   files are created 0600 before the database library opens them.
 - Rekey flushes the directory after its rename and refuses to run over a leftover journal.
+- Hardware connection-string errors no longer echo the input, which can hold a password or PIN.
 - macOS `set` and `delete` make one keychain call each, and `list_secrets` no longer panics on an
   empty keychain.
 

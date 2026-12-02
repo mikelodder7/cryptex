@@ -33,13 +33,15 @@ In principle, a system's secure enclave should be able to keep some credentials 
 Mac OS X, Linux, and Android have built-in keychains that are guarded by the operating system.
 iOS and Android come with hardware secure enclaves or trusted execution environments for managing the secrets stored in the keychain.
 
-This first iteration uses the OS keychain or an equivalent and uses the command line or is a C callable API.
+*Cryptex* can use the OS keychain, encrypted files, a YubiHSM 2 or a Nitrokey 3, from the command line
+or as a Rust library.
 Future work could allow for communication over unix or tcp sockets with *Cryptex* running as a daemon process.
 
 Currently Mac OS X offers support for a [CLI tool](https://www.netmeister.org/blog/keychain-passwords.html) and [libraries](https://developer.apple.com/documentation/security) but they are complex to understand and can be prone to misuse due to misunderstandings.
 *Cryptex* removes the complexity by choosing secure defaults so developers can focus on their job.
 
-*Cryptex* is written in Rust and has no external dependencies to do its job except DBus on Linux.
+*Cryptex* is written in Rust. The OS keyrings need nothing beyond the operating system (and DBus on
+Linux); the optional backends add their own needs, listed under [Build from source](#build-from-source).
 
 *Cryptex* also supports file-backed keyrings instead of the OS keyring. The `file` feature enables
 the [SQLCipher](https://www.zetetic.net/sqlcipher/) backend, and the `encrypted-vfs` feature enables
@@ -137,6 +139,13 @@ For the native Turso backend:
 ```text
 password=<password> salt=<salt value> cipher=aegis256
 password=<password> salt=<salt value> cipher=aes256gcm
+```
+
+The `file_keyring` example walks through creating, listing, rekeying and deleting with the
+encrypted VFS:
+
+```bash
+cargo run --example file_keyring --no-default-features --features encrypted-vfs
 ```
 
 The `default_argon2_params` example derives a key and prints elapsed time for the current defaults.
@@ -518,6 +527,12 @@ credential=<hex from setup> pin=123456 rp_id=cryptex service=myapp
 ```bash
 cryptex -k nitrokey set "credential=<hex> service=myapp" aws-key ./aws-key.txt
 cryptex -k nitrokey get "credential=<hex> service=myapp" aws-key
+```
+
+The `nitrokey` example does the setup on its first run and a set, get, list and delete after:
+
+```bash
+cargo run --example nitrokey --no-default-features --features nitrokey
 ```
 
 ## Future KMS Backends

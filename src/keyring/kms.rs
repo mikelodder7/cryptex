@@ -47,14 +47,16 @@ const ENTRY_VERSION: u8 = 1;
 
 // ─── KmsBackend trait ────────────────────────────────────────────────────────
 
-/// Abstraction over any external key-management system (YubiHSM, AWS KMS, etc.)
+/// Abstraction over any external key-management system (YubiHSM, a FIDO2 key's
+/// `hmac-secret`, AWS KMS, etc.)
 /// that can provide entropy and compute HMAC-SHA256 without exposing the raw key.
 pub trait KmsBackend: Send + Sync {
-    /// Short, filesystem-safe name for this backend (e.g. `"yubihsm"`, `"aws-kms"`).
+    /// Short, filesystem-safe name for this backend (e.g. `"yubihsm"`, `"nitrokey"`).
     /// Used as a directory component under `~/.cryptex/<backend_name>/<service>/`.
     fn backend_name(&self) -> &'static str;
 
     /// The key identifier for the signing key in use (e.g. a YubiHSM object ID like `"2"`,
+    /// a hash of a FIDO2 credential ID,
     /// an AWS KMS key ARN, or a UUID).  The raw UTF-8 bytes are bound into the HMAC input
     /// and AAD of every entry, so entries are tied to a specific key.
     fn key_id(&self) -> &str;
