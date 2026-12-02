@@ -2,8 +2,42 @@
     Copyright Michael Lodder. All Rights Reserved.
     SPDX-License-Identifier: Apache-2.0
 */
+//! Store and fetch secrets in secure keyrings behind one small API.
+//!
+//! Every backend implements [`KeyRing`] (or [`DynKeyRing`] for trait
+//! objects): `get_secret`, `set_secret` and `delete_secret` by id. The
+//! backends, each behind a cargo feature:
+//!
+//! - OS keyrings: macOS Keychain (`macos-keychain`), Windows Credential
+//!   Manager (`windows-credentials`) and the Linux Secret Service
+//!   (`linux-secret-service`). These are the default features.
+//! - File keyrings: `sqlcipher` (`file`), `encrypted_vfs`
+//!   (`encrypted-vfs`), `turso` (`turso`) and `turso_encrypted_io`
+//!   (`turso-encrypted-io`), opened with a connection string such as
+//!   `password=... salt=...`; see `file_common::ConnectionParams`.
+//! - In-memory and browser keyrings: `memory`, `web-storage`, `indexeddb`,
+//!   `turso-opfs` and the `js` bindings.
+//! - Hardware: YubiHSM 2 (`yubihsm-usb`, `yubihsm-http`).
+//!
+//! The `fips` feature limits every keyring to FIPS-approved algorithms
+//! (AES-256-GCM and PBKDF2-HMAC-SHA256). `migrate` reads 2.x encrypted VFS
+//! and Turso encrypted IO files.
+//!
+//! ```no_run
+//! # #[cfg(feature = "encrypted-vfs")]
+//! # {
+//! use cryptex::KeyRing;
+//! use cryptex::encrypted_vfs::EncryptedVfsKeyring;
+//!
+//! let params = "password='correct horse'".parse().unwrap();
+//! let mut keyring = EncryptedVfsKeyring::with_params(&params, None).unwrap();
+//! keyring.set_secret("aws", b"AKIA...").unwrap();
+//! assert_eq!(keyring.get_secret("aws").unwrap().as_slice(), b"AKIA...");
+//! # }
+//! ```
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(
+    missing_docs,
     warnings,
     unused_import_braces,
     unused_qualifications,
@@ -11,6 +45,7 @@
     trivial_numeric_casts
 )]
 
+/// The error type every keyring returns.
 pub mod error;
 mod keyring;
 

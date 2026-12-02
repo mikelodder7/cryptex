@@ -28,6 +28,7 @@
 - `cryptex::migrate` reads 2.x encrypted VFS and Turso encrypted IO files.
 - The CLI drives file keyrings: `--keyring sqlcipher|evfs|turso|turso-io`, plus `migrate`.
 - `keys()` on every file keyring.
+- Crate-level documentation, docs on every public item, and `missing_docs` enforced.
 
 ### Security
 

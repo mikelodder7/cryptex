@@ -34,6 +34,7 @@ use super::*;
 use crate::error::KeyRingError;
 use std::collections::BTreeMap;
 
+/// Generic passwords in the user's login keychain, one per service and id.
 pub struct MacOsKeyRing {
     service: String,
 }

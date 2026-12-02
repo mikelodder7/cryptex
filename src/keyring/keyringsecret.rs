@@ -27,18 +27,22 @@ unsafe impl Send for KeyRingSecret {}
 unsafe impl Sync for KeyRingSecret {}
 
 impl KeyRingSecret {
+    /// Wrap `d` as a secret; it is zeroized when the secret is dropped.
     pub fn new(d: Vec<u8>) -> Self {
         KeyRingSecret(d)
     }
 
+    /// The secret's bytes.
     pub fn as_slice(&self) -> &[u8] {
         self.0.as_slice()
     }
 
+    /// The secret's bytes, mutably.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.0.as_mut_slice()
     }
 
+    /// A copy of the secret's bytes. The copy is not zeroized on drop.
     pub fn to_vec(&self) -> Vec<u8> {
         self.0.to_vec()
     }
@@ -62,10 +66,12 @@ impl KeyRingSecret {
     }
 
     #[inline]
+    /// Whether the secret has no bytes
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// Encode `input` with postcard as a secret.
     #[cfg(feature = "serde")]
     pub fn from_serde<S: Serialize>(input: S) -> Result<Self, KeyRingError> {
         Ok(Self(
@@ -73,6 +79,7 @@ impl KeyRingSecret {
         ))
     }
 
+    /// Decode the secret with postcard.
     #[cfg(feature = "serde")]
     pub fn to_serde<D: DeserializeOwned>(&self) -> Result<D, KeyRingError> {
         postcard::from_bytes(&self.0).map_err(|e| KeyRingError::from(e.to_string().as_str()))

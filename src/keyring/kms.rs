@@ -79,11 +79,13 @@ pub trait KmsBackend: Send + Sync {
 /// `version(1) || key_id_len_LE(2) || key_id(key_id_len) || device_id(16) || nonce(12) || ct_len_LE(4) || ct`
 #[derive(Clone)]
 pub struct Entry {
+    /// Serialization format version.
     pub version: u8,
     /// Backend key identifier (e.g. `"2"`, a UUID, or a KMS ARN).
     pub key_id: String,
     /// 16-byte device/instance identifier from [`KmsBackend::device_id`].
     pub device_id: [u8; 16],
+    /// The AES-256-GCM nonce.
     pub nonce: [u8; 12],
     /// AES-256-GCM ciphertext (includes 16-byte authentication tag).
     pub ciphertext: Vec<u8>,

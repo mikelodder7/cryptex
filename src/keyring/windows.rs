@@ -53,6 +53,8 @@ fn unprotect_legacy(blob: &[u8]) -> Option<Vec<u8>> {
     Some(secret)
 }
 
+/// Generic credentials in Windows Credential Manager, named
+/// `user:service:id`.
 pub struct WindowsOsKeyRing {
     service: String,
     username: String,

@@ -52,6 +52,18 @@ XChaCha20-Poly1305 / AES-256-GCM page encryption as `encrypted-vfs`. Both Turso 
 experimental upstream.
 You can check if SQLCipher is enabled by running `allows_file()`.
 
+| Feature | What it adds |
+|---------|--------------|
+| `macos-keychain`, `windows-credentials`, `linux-secret-service` | The OS keyrings (default) |
+| `file` | SQLCipher keyring |
+| `encrypted-vfs` | SQLite keyring with cryptex page encryption, and `migrate` for 2.x files |
+| `turso` | Turso keyring with Turso's own page encryption |
+| `turso-encrypted-io` | Turso keyring with cryptex page encryption |
+| `memory`, `web-storage`, `indexeddb`, `turso-opfs`, `js` | In-memory and browser keyrings |
+| `yubihsm-usb`, `yubihsm-http` | YubiHSM 2 |
+| `serde` | `KeyRingSecret::from_serde` / `to_serde` |
+| `fips` | Only FIPS-approved algorithms (see [FIPS mode](#fips-mode)) |
+
 The file-backed keyrings derive the encryption key from a password and a salt. Similar to how
 databases use connection strings, this library employs a connection string to indicate the values.
 The SQLCipher and native Turso backends need both:
@@ -527,6 +539,18 @@ let secret = keyring.get_secret("test_key")?;
 keyring.delete_secret("test_key")?;
 ```
 
+A file keyring is opened from a connection string and a directory (`None` for `~/.cryptex`):
+
+```rust
+use cryptex::KeyRing;
+use cryptex::encrypted_vfs::EncryptedVfsKeyring;
+
+let params = "password='correct horse battery staple'".parse()?;
+let mut keyring = EncryptedVfsKeyring::with_params(&params, None)?;
+keyring.set_secret("test_key", b"secret")?;
+let ids = keyring.keys()?; // every id, in order
+```
+
 ## Run the program
 
 Basic Usage
@@ -583,7 +607,9 @@ to retrieve targeted secrets. However, this is better than the secrets existing 
 *Cryptex* takes at least two arguments: service_name and ID.
 When storing a secret, an additional parameter is needed. If omitted (the preferred method) the value is read from STDIN.
 
-In the case of using a file-backed keyring, the service_name is the connection string to be used.
+For a file-backed keyring (`--keyring sqlcipher|evfs|turso|turso-io`) the service_name is the
+keyring's directory, and the connection string comes from `CRYPTEX_CONNECTION` or a prompt; see
+[File keyrings from the command line](#file-keyrings-from-the-command-line).
 
 ### Storing a secret
 ```bash
@@ -617,10 +643,9 @@ cryptex list
 
 ### Peek secrets
 *Cryptex* can retrieve all or a subset of secrets in the keyring. Peek without
-any arguments will pull out all keyring names and their values. Because Cryptex
-encrypts values before storing them in the keyring if it can, those values
-will be returned as hex values instead of their associated plaintext.
-Peek filtering is different based on the operating system.
+any arguments will pull out all keyring names and their values, as the OS
+keyring stores them. Peek is only for OS keyrings, and its filtering differs by
+operating system.
 
 For OSX, filtering is based on the **kind** that should be read. It can be __generic__ or __internet__ passwords.
 __generic__ only requires the *service* and *account* labels. __internet__ requires the *server*, *account*, *protocol*, *authentication_type* values.
@@ -676,6 +701,14 @@ For YubiHSM support, install [libusb](https://libusb.info/) first, then build wi
 cargo build --release --features yubihsm-usb
 # or
 cargo build --release --features yubihsm-http
+```
+
+For file keyrings, add their features; `encrypted-vfs` needs libclang. Add `fips` to restrict
+everything to FIPS-approved algorithms:
+
+```bash
+cargo build --release --features file,encrypted-vfs,turso,turso-encrypted-io
+cargo build --release --no-default-features --features encrypted-vfs,fips
 ```
 
 Libcryptex is the library that can be linked to programs to manage secrets.

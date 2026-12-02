@@ -12,6 +12,7 @@ mod cipher;
 
 mod keyringsecret;
 
+/// A keyring in a bundled SQLite database whose pages cryptex encrypts.
 #[cfg(feature = "encrypted-vfs")]
 pub mod encrypted_vfs;
 #[cfg(any(
@@ -26,8 +27,10 @@ pub mod file_common;
 pub mod indexeddb;
 #[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
 pub mod kms;
+/// The Linux Secret Service (GNOME Keyring, KWallet) keyring.
 #[cfg(all(target_os = "linux", feature = "linux-secret-service"))]
 pub mod linux;
+/// The macOS Keychain keyring.
 #[cfg(all(target_os = "macos", feature = "macos-keychain"))]
 pub mod macos;
 #[cfg(feature = "memory")]
@@ -47,6 +50,7 @@ mod page_header;
     feature = "turso-opfs"
 ))]
 mod page_store;
+/// A keyring in a SQLCipher database.
 #[cfg(feature = "file")]
 pub mod sqlcipher;
 #[cfg(any(feature = "file", feature = "encrypted-vfs"))]
@@ -63,6 +67,7 @@ mod turso_web;
 pub mod web_storage;
 #[cfg(any(feature = "turso-opfs", feature = "turso"))]
 mod web_time;
+/// The Windows Credential Manager keyring.
 #[cfg(all(target_os = "windows", feature = "windows-credentials"))]
 pub mod windows;
 #[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
@@ -88,6 +93,7 @@ pub use self::windows::WindowsOsKeyRing as OsKeyRing;
 
 use std::collections::BTreeMap;
 
+/// The result type every keyring returns.
 pub type Result<T> = std::result::Result<T, crate::error::KeyRingError>;
 
 pub use keyringsecret::*;
@@ -194,11 +200,13 @@ fn get_username() -> String {
     }
 }
 
+/// Whether the SQLCipher keyring (the `file` feature) is compiled in.
 #[cfg(feature = "file")]
 pub const fn allows_file() -> bool {
     true
 }
 
+/// Whether the SQLCipher keyring (the `file` feature) is compiled in.
 #[cfg(not(feature = "file"))]
 pub const fn allows_file() -> bool {
     false
@@ -309,20 +317,26 @@ pub const fn default_iterations() -> u32 {
 
 /// A trait for all key rings
 pub trait KeyRing: Send + Sync {
+    /// Fetch the secret stored under `id`.
     fn get_secret<S: AsRef<str>>(&mut self, id: S) -> Result<KeyRingSecret>;
 
+    /// Store `secret` under `id`, replacing any secret already there.
     fn set_secret<S: AsRef<str>, B: AsRef<[u8]>>(&mut self, id: S, secret: B) -> Result<()>;
 
+    /// Remove the secret stored under `id`.
     fn delete_secret<S: AsRef<str>>(&mut self, id: S) -> Result<()>;
 }
 
 /// Modification of [`KeyRing`] trait suitable for trait Objects. Implementers
 /// should use this trait and [`KeyRing`] will be implemented automatically
 pub trait DynKeyRing: Send + Sync {
+    /// Fetch the secret stored under `id`.
     fn get_secret(&mut self, id: &str) -> Result<KeyRingSecret>;
 
+    /// Store `secret` under `id`, replacing any secret already there.
     fn set_secret(&mut self, id: &str, secret: &[u8]) -> Result<()>;
 
+    /// Remove the secret stored under `id`.
     fn delete_secret(&mut self, id: &str) -> Result<()>;
 }
 
@@ -342,16 +356,22 @@ impl<D: DynKeyRing> KeyRing for D {
 
 /// A KeyRing that can be created from a service name
 pub trait NewKeyRing: Sized {
+    /// Open the keyring. For OS keyrings `service` is the service name; for
+    /// file keyrings it is a connection string, and the keyring lives in
+    /// `~/.cryptex`.
     fn new<S: AsRef<str>>(service: S) -> Result<Self>;
 }
 
 /// A Keyring that allows inspecting the identifiers
 pub trait PeekableKeyRing {
+    /// Every entry matching `id`, a comma-separated list of `name=value`
+    /// filters, as `(description, secret)` pairs. An empty `id` matches all.
     fn peek_secret<S: AsRef<str>>(id: S) -> Result<Vec<(String, KeyRingSecret)>>;
 }
 
 /// A Keyring that allows listing the identifiers
 pub trait ListKeyRing {
+    /// The attributes of every entry, without their secrets.
     fn list_secrets() -> Result<Vec<BTreeMap<String, String>>>;
 }
 

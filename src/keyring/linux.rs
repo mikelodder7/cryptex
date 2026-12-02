@@ -10,6 +10,8 @@ use crate::error::KeyRingError;
 
 use std::collections::{BTreeMap, HashMap};
 
+/// Secrets in the Secret Service's default collection, tagged with the
+/// service, user and id.
 pub struct LinuxOsKeyRing<'a> {
     keychain: SecretService<'a>,
     service: String,
