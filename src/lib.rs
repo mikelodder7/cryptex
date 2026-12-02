@@ -17,7 +17,8 @@
 //!   `password=... salt=...`; see `file_common::ConnectionParams`.
 //! - In-memory and browser keyrings: `memory`, `web-storage`, `indexeddb`,
 //!   `turso-opfs` and the `js` bindings.
-//! - Hardware: YubiHSM 2 (`yubihsm-usb`, `yubihsm-http`).
+//! - Hardware: YubiHSM 2 (`yubihsm-usb`, `yubihsm-http`) and Nitrokey 3 or
+//!   any FIDO2 key with `hmac-secret` (`nitrokey`).
 //!
 //! The `fips` feature limits every keyring to FIPS-approved algorithms
 //! (AES-256-GCM and PBKDF2-HMAC-SHA256). `migrate` reads 2.x encrypted VFS
@@ -73,10 +74,18 @@ pub use keyring::file_common;
 #[cfg_attr(docsrs, doc(cfg(feature = "memory")))]
 #[cfg(feature = "indexeddb")]
 pub use keyring::indexeddb;
-#[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
+#[cfg(any(
+    feature = "yubihsm-usb",
+    feature = "yubihsm-http",
+    feature = "nitrokey"
+))]
 #[cfg_attr(
     docsrs,
-    doc(cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http")))
+    doc(cfg(any(
+        feature = "yubihsm-usb",
+        feature = "yubihsm-http",
+        feature = "nitrokey"
+    )))
 )]
 pub use keyring::kms;
 #[cfg(all(target_os = "linux", feature = "linux-secret-service"))]
@@ -96,6 +105,9 @@ pub use keyring::memory;
     doc(cfg(all(feature = "encrypted-vfs", not(feature = "fips"))))
 )]
 pub use keyring::migrate;
+#[cfg(feature = "nitrokey")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nitrokey")))]
+pub use keyring::nitrokey;
 #[cfg(feature = "web-storage")]
 pub use keyring::web_storage;
 

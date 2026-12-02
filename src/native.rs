@@ -14,6 +14,7 @@ use colored::Colorize;
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
     feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",
@@ -27,6 +28,7 @@ use std::fs::File;
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
     feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",
@@ -40,6 +42,7 @@ use std::io::{self, IsTerminal, Read, Write};
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
     feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",
@@ -53,6 +56,7 @@ use std::path::PathBuf;
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
     feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",
@@ -68,6 +72,7 @@ use zeroize::Zeroize;
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
 ))]
 use cryptex::{KeyRing, KeyRingSecret};
 
@@ -77,6 +82,7 @@ use cryptex::{KeyRing, KeyRingSecret};
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
 ))]
 use std::collections::BTreeMap;
 
@@ -100,11 +106,24 @@ use cryptex::windows::WindowsOsKeyRing as OsKeyRing;
 
 // ── YubiHSM ───────────────────────────────────────────────────────────────────
 
-#[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
+#[cfg(any(
+    feature = "yubihsm-usb",
+    feature = "yubihsm-http",
+    feature = "nitrokey"
+))]
 use cryptex::NewKeyRing;
+#[cfg(any(
+    feature = "yubihsm-usb",
+    feature = "yubihsm-http",
+    feature = "nitrokey"
+))]
+use cryptex::kms::{KmsBackend, KmsKeyRing};
 
 #[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
-use cryptex::yubihsm::YubiHsmKeyRing;
+use cryptex::yubihsm::YubiHsmBackend;
+
+#[cfg(feature = "nitrokey")]
+use cryptex::nitrokey::{NitrokeyBackend, NitrokeyKeyRing};
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -120,7 +139,7 @@ pub(crate) fn main() {
                 .value_name("TYPE")
                 .global(true)
                 .help(
-                    "Keyring backend to use: 'os' (default), 'yubihsm', or a file keyring: \
+                    "Keyring backend to use: 'os' (default), 'yubihsm', 'nitrokey', or a file keyring: \
                      'sqlcipher', 'evfs', 'turso', 'turso-io'. File keyrings take their \
                      directory as SERVICE ('default' for ~/.cryptex) and read the connection \
                      string from CRYPTEX_CONNECTION, or prompt for the password.",
@@ -191,6 +210,19 @@ pub(crate) fn main() {
                 ),
         )
         .subcommand(
+            Command::new("setup")
+                .about(
+                    "Create the FIDO2 credential a 'nitrokey' keyring uses and print its ID \
+                     for the credential= parameter. Needs a touch.",
+                )
+                .arg(
+                    Arg::new("SERVICE")
+                        .help("Optional connection string with pin= and rp_id=")
+                        .required(false)
+                        .index(1),
+                ),
+        )
+        .subcommand(
             Command::new("migrate")
                 .about(
                     "Copy the secrets from a cryptex 2.x 'evfs' or 'turso-io' keyring file into \
@@ -232,9 +264,15 @@ fn dispatch(matches: &ArgMatches) {
         .unwrap_or("os");
 
     match keyring_type {
+        "nitrokey" => {
+            #[cfg(feature = "nitrokey")]
+            dispatch_nitrokey(matches);
+            #[cfg(not(feature = "nitrokey"))]
+            die::<()>("Nitrokey support is not compiled in. Enable the 'nitrokey' feature.");
+        }
         "yubihsm" => {
             #[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
-            dispatch_yubihsm(matches);
+            dispatch_kms::<YubiHsmBackend>("YubiHSM", matches);
             #[cfg(not(any(feature = "yubihsm-usb", feature = "yubihsm-http")))]
             die::<()>(
                 "YubiHSM support is not compiled in. \
@@ -244,7 +282,7 @@ fn dispatch(matches: &ArgMatches) {
         "os" => dispatch_os(matches),
         "sqlcipher" | "evfs" | "turso" | "turso-io" => dispatch_file(keyring_type, matches),
         other => die::<()>(&format!(
-            "Unknown keyring type '{}'. Valid options: os, yubihsm, sqlcipher, evfs, turso, turso-io",
+            "Unknown keyring type '{}'. Valid options: os, yubihsm, nitrokey, sqlcipher, evfs, turso, turso-io",
             other
         )),
     }
@@ -387,74 +425,91 @@ fn os_open(matches: &ArgMatches) -> OsKeyRing {
     get_os_keyring(service).unwrap_or_else(|e| die(&format!("Unable to open OS keyring: {}", e)))
 }
 
-// ── YubiHSM dispatch ─────────────────────────────────────────────────────────
+// ── KMS/HSM dispatch (YubiHSM, Nitrokey) ─────────────────────────────────────
 
-#[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
-fn dispatch_yubihsm(matches: &ArgMatches) {
+#[cfg(any(
+    feature = "yubihsm-usb",
+    feature = "yubihsm-http",
+    feature = "nitrokey"
+))]
+fn dispatch_kms<B: KmsBackend>(label: &str, matches: &ArgMatches)
+where
+    KmsKeyRing<B>: NewKeyRing,
+{
     if let Some(m) = matches.subcommand_matches("get") {
-        yubihsm_get(m);
+        let mut ring = kms_open::<B>(label, m);
+        let id = get_id(m, true);
+        let secret = ring
+            .get_secret(&id)
+            .unwrap_or_else(|e| die::<KeyRingSecret>(&e.to_string()));
+        io::stdout().write_all(secret.as_slice()).unwrap();
+        io::stdout().flush().unwrap();
     } else if let Some(m) = matches.subcommand_matches("set") {
-        yubihsm_set(m);
+        let mut ring = kms_open::<B>(label, m);
+        let id = m.get_one::<String>("ID").map(|s| s.as_str()).unwrap();
+        let mut secret = read_input(m, "SECRET", true);
+        ring.set_secret(id, &secret)
+            .unwrap_or_else(|e| die::<()>(&format!("Failed: {}", e)));
+        secret.zeroize();
+        println!("{}", "Success".green());
     } else if let Some(m) = matches.subcommand_matches("delete") {
-        yubihsm_delete(m);
+        let mut ring = kms_open::<B>(label, m);
+        let id = get_id(m, true);
+        ring.delete_secret(&id)
+            .unwrap_or_else(|e| die::<()>(&e.to_string()));
+        println!("{}", "Success".green());
     } else if let Some(m) = matches.subcommand_matches("list") {
-        yubihsm_list(m);
+        let entries = kms_open::<B>(label, m)
+            .list_secrets()
+            .unwrap_or_else(|e| die::<Vec<BTreeMap<String, String>>>(&e.to_string()));
+        for entry in entries {
+            println!("{:?}", entry);
+        }
     } else if matches.subcommand_matches("peek").is_some() {
-        die::<()>("The 'peek' command is not supported for the YubiHSM backend.");
+        die::<()>(&format!(
+            "The 'peek' command is not supported for the {} backend.",
+            label
+        ));
     } else {
         die::<()>("Please specify a command: get | set | delete | list");
     }
 }
 
-#[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
-fn yubihsm_open(matches: &ArgMatches) -> YubiHsmKeyRing {
+#[cfg(any(
+    feature = "yubihsm-usb",
+    feature = "yubihsm-http",
+    feature = "nitrokey"
+))]
+fn kms_open<B: KmsBackend>(label: &str, matches: &ArgMatches) -> KmsKeyRing<B>
+where
+    KmsKeyRing<B>: NewKeyRing,
+{
     let connstr = matches
         .get_one::<String>("SERVICE")
         .map(|s| s.as_str())
-        .unwrap_or_else(|| die("A YubiHSM connection string is required as the SERVICE argument"));
-    YubiHsmKeyRing::new(connstr)
-        .unwrap_or_else(|e| die(&format!("Failed to connect to YubiHSM: {}", e)))
+        .unwrap_or_else(|| {
+            die(&format!(
+                "A {} connection string is required as the SERVICE argument",
+                label
+            ))
+        });
+    KmsKeyRing::<B>::new(connstr)
+        .unwrap_or_else(|e| die(&format!("Failed to connect to {}: {}", label, e)))
 }
 
-#[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
-fn yubihsm_get(matches: &ArgMatches) {
-    let mut ring = yubihsm_open(matches);
-    let id = get_id(matches, true);
-    let secret = ring
-        .get_secret(&id)
-        .unwrap_or_else(|e| die::<KeyRingSecret>(&e.to_string()));
-    io::stdout().write_all(secret.as_slice()).unwrap();
-    io::stdout().flush().unwrap();
-}
-
-#[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
-fn yubihsm_set(matches: &ArgMatches) {
-    let mut ring = yubihsm_open(matches);
-    let id = matches.get_one::<String>("ID").map(|s| s.as_str()).unwrap();
-    let mut secret = read_input(matches, "SECRET", true);
-    ring.set_secret(id, &secret)
-        .unwrap_or_else(|e| die::<()>(&format!("Failed: {}", e)));
-    secret.zeroize();
-    println!("{}", "Success".green());
-}
-
-#[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
-fn yubihsm_delete(matches: &ArgMatches) {
-    let mut ring = yubihsm_open(matches);
-    let id = get_id(matches, true);
-    ring.delete_secret(&id)
-        .unwrap_or_else(|e| die::<()>(&e.to_string()));
-    println!("{}", "Success".green());
-}
-
-#[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
-fn yubihsm_list(matches: &ArgMatches) {
-    let ring = yubihsm_open(matches);
-    let entries = ring
-        .list_hsm_secrets()
-        .unwrap_or_else(|e| die::<Vec<BTreeMap<String, String>>>(&e.to_string()));
-    for entry in entries {
-        println!("{:?}", entry);
+#[cfg(feature = "nitrokey")]
+fn dispatch_nitrokey(matches: &ArgMatches) {
+    if let Some(m) = matches.subcommand_matches("setup") {
+        let connstr = m
+            .get_one::<String>("SERVICE")
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        eprintln!("Touch your security key to create the credential.");
+        let credential = NitrokeyKeyRing::setup(connstr)
+            .unwrap_or_else(|e| die(&format!("Setup failed: {}", e)));
+        println!("{}", credential);
+    } else {
+        dispatch_kms::<NitrokeyBackend>("Nitrokey", matches);
     }
 }
 
@@ -721,6 +776,7 @@ fn file_migrate(_kind: &str, _matches: &ArgMatches) {
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
     feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",
@@ -737,6 +793,7 @@ fn get_id(matches: &ArgMatches, read_stdin: bool) -> String {
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
     feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",
@@ -775,6 +832,7 @@ fn read_input(matches: &ArgMatches, name: &str, read_stdin: bool) -> Vec<u8> {
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
     feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",
@@ -799,6 +857,7 @@ fn read_stream<R: Read>(f: &mut R) -> Vec<u8> {
     all(target_os = "linux", feature = "linux-secret-service"),
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
     feature = "file",
     feature = "encrypted-vfs",
     feature = "turso",

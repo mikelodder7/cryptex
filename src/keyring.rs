@@ -25,7 +25,11 @@ pub mod encrypted_vfs;
 pub mod file_common;
 #[cfg(feature = "indexeddb")]
 pub mod indexeddb;
-#[cfg(any(feature = "yubihsm-usb", feature = "yubihsm-http"))]
+#[cfg(any(
+    feature = "yubihsm-usb",
+    feature = "yubihsm-http",
+    feature = "nitrokey"
+))]
 pub mod kms;
 /// The Linux Secret Service (GNOME Keyring, KWallet) keyring.
 #[cfg(all(target_os = "linux", feature = "linux-secret-service"))]
@@ -37,6 +41,9 @@ pub mod macos;
 pub mod memory;
 #[cfg(all(feature = "encrypted-vfs", not(feature = "fips")))]
 pub mod migrate;
+/// A keyring keyed by a Nitrokey 3 (or any FIDO2 key) through `hmac-secret`.
+#[cfg(feature = "nitrokey")]
+pub mod nitrokey;
 #[cfg(feature = "turso-opfs")]
 pub mod opfs;
 #[cfg(any(feature = "encrypted-vfs", feature = "turso-encrypted-io"))]
@@ -141,6 +148,7 @@ pub fn get_os_keyring(service: &str) -> Result<OsKeyRing<'_>> {
     feature = "turso-encrypted-io",
     feature = "yubihsm-usb",
     feature = "yubihsm-http",
+    feature = "nitrokey",
 )))]
 compile_error!("no keyring implementation is selected or available for this platform");
 
@@ -154,13 +162,14 @@ compile_error!("no keyring implementation is selected or available for this plat
         feature = "encrypted-vfs",
         feature = "yubihsm-usb",
         feature = "yubihsm-http",
+        feature = "nitrokey",
         feature = "linux-secret-service",
         feature = "macos-keychain",
         feature = "windows-credentials",
     )
 ))]
 compile_error!(
-    "the file, encrypted-vfs, yubihsm and OS keyring backends are not available on wasm; \
+    "the file, encrypted-vfs, yubihsm, nitrokey and OS keyring backends are not available on wasm; \
      use the memory, web-storage, indexeddb, turso-opfs or turso features instead"
 );
 

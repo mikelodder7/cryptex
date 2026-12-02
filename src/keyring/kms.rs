@@ -432,6 +432,43 @@ pub(crate) fn read_entry_file(path: &Path) -> Result<(String, Entry)> {
 }
 
 /// Storage directory for a given backend + service.
+/// Feed each `key=value` pair of a hardware backend's connection string to
+/// `set`. A value may be wrapped in single quotes to hold spaces.
+pub(crate) fn parse_pairs<F>(s: &str, mut set: F) -> Result<()>
+where
+    F: FnMut(&str, &str) -> Result<()>,
+{
+    let mut rest = s;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let eq = rest.find('=').ok_or_else(|| KeyRingError::GeneralError {
+            msg: "expected 'key=value' in the connection string".to_string(),
+        })?;
+        let key = rest[..eq].trim_end();
+        rest = &rest[eq + 1..];
+
+        let (value, remaining) = if let Some(after_open) = rest.strip_prefix('\'') {
+            let close = after_open
+                .find('\'')
+                .ok_or_else(|| KeyRingError::GeneralError {
+                    msg: "unterminated quoted value".to_string(),
+                })?;
+            (&after_open[..close], &after_open[close + 1..])
+        } else {
+            match rest.find(char::is_whitespace) {
+                Some(ws) => (&rest[..ws], &rest[ws..]),
+                None => (rest, ""),
+            }
+        };
+
+        set(key, value)?;
+        rest = remaining;
+    }
+}
+
 pub(crate) fn entry_dir(backend_name: &str, service: &str) -> Result<PathBuf> {
     let base = dirs::home_dir().ok_or_else(|| KeyRingError::GeneralError {
         msg: "could not determine home directory".to_string(),

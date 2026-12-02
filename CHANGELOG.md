@@ -27,6 +27,8 @@
   Argon2id. The implementations are RustCrypto, not a CMVP-validated module.
 - `cryptex::migrate` reads 2.x encrypted VFS and Turso encrypted IO files.
 - The CLI drives file keyrings: `--keyring sqlcipher|evfs|turso|turso-io`, plus `migrate`.
+- The `nitrokey` feature: a keyring keyed by a Nitrokey 3, or any FIDO2 key, through
+  `hmac-secret`, with `cryptex -k nitrokey setup|get|set|delete|list`. Adds `ctap-hid-fido2`.
 - `keys()` on every file keyring.
 - Crate-level documentation, docs on every public item, and `missing_docs` enforced.
 

@@ -33,7 +33,7 @@
 //! ).unwrap();
 //! ```
 
-use super::kms::{KmsBackend, KmsKeyRing};
+use super::kms::{KmsBackend, KmsKeyRing, parse_pairs};
 use super::*;
 use crate::error::KeyRingError;
 use sha2::{Digest, Sha256};
@@ -283,37 +283,7 @@ impl FromStr for ConnectionParams {
 
     fn from_str(s: &str) -> Result<Self> {
         let mut params = Self::default();
-        let mut rest = s;
-
-        loop {
-            rest = rest.trim_start();
-            if rest.is_empty() {
-                break;
-            }
-            let eq = rest.find('=').ok_or_else(|| KeyRingError::GeneralError {
-                msg: format!("expected 'key=value', got: '{}'", rest),
-            })?;
-            let key = rest[..eq].trim_end();
-            rest = &rest[eq + 1..];
-
-            let (value, remaining) = if let Some(after_open) = rest.strip_prefix('\'') {
-                let close = after_open
-                    .find('\'')
-                    .ok_or_else(|| KeyRingError::GeneralError {
-                        msg: "unterminated quoted value".to_string(),
-                    })?;
-                (&after_open[..close], &after_open[close + 1..])
-            } else {
-                match rest.find(char::is_whitespace) {
-                    Some(ws) => (&rest[..ws], &rest[ws..]),
-                    None => (rest, ""),
-                }
-            };
-
-            params.set_param(key, value)?;
-            rest = remaining;
-        }
-
+        parse_pairs(s, |key, value| params.set_param(key, value))?;
         Ok(params)
     }
 }

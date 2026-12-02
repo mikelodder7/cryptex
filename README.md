@@ -61,6 +61,7 @@ You can check if SQLCipher is enabled by running `allows_file()`.
 | `turso-encrypted-io` | Turso keyring with cryptex page encryption |
 | `memory`, `web-storage`, `indexeddb`, `turso-opfs`, `js` | In-memory and browser keyrings |
 | `yubihsm-usb`, `yubihsm-http` | YubiHSM 2 |
+| `nitrokey` | Nitrokey 3, or any FIDO2 key with `hmac-secret` |
 | `serde` | `KeyRingSecret::from_serde` / `to_serde` |
 | `fips` | Only FIPS-approved algorithms (see [FIPS mode](#fips-mode)) |
 
@@ -470,6 +471,55 @@ let entries = ring.list_hsm_secrets()?;
 
 ---
 
+### Nitrokey 3 (FIDO2 `hmac-secret`)
+
+The `nitrokey` feature uses a [Nitrokey 3](https://www.nitrokey.com/products/nitrokeys) over USB.
+The Nitrokey has no HMAC key object like the YubiHSM, so the backend uses FIDO2's `hmac-secret`
+extension: the token generates a random key for a credential, never exports it, and returns
+`HMAC-SHA256(key, SHA-256(msg))` on request. That is the HMAC the shared protocol above needs.
+Nothing is Nitrokey-specific, so a YubiKey, SoloKey or other FIDO2 key with `hmac-secret` works
+too.
+
+The firmware requires a touch for every `hmac-secret` call, so each `get` and `set` waits for a
+touch (prompted on stderr). `list` and `delete` do not. FIDO2 has no serial number or random
+number command, so `device_id` is derived from the credential ID and nonces use the OS RNG alone.
+
+#### One-time setup
+
+Create the credential (one touch) and keep the ID it returns:
+
+```rust
+use cryptex::nitrokey::NitrokeyKeyRing;
+
+let credential = NitrokeyKeyRing::setup("")?; // or "pin=123456" if the token has a FIDO2 PIN
+```
+
+```bash
+cryptex -k nitrokey setup
+```
+
+The credential ID is not stored on the token. Losing it loses the secrets, so back it up with
+the files in `~/.cryptex/nitrokey/`.
+
+#### Connection string
+
+```text
+credential=<hex from setup> service=myapp
+credential=<hex from setup> pin=123456 rp_id=cryptex service=myapp
+```
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `credential` | (required) | Credential ID from setup, as hex |
+| `pin` | (none) | FIDO2 PIN, if the token has one |
+| `rp_id` | `cryptex` | Relying party ID; must match setup |
+| `service` | `default` | Service name, used as a storage subdirectory |
+
+```bash
+cryptex -k nitrokey set "credential=<hex> service=myapp" aws-key ./aws-key.txt
+cryptex -k nitrokey get "credential=<hex> service=myapp" aws-key
+```
+
 ## Future KMS Backends
 
 The `KmsBackend` trait is designed to be implemented by any system that can compute an
@@ -694,6 +744,10 @@ To make a distributable executable, run the following commands:
 1. `cargo build --release` — when this is finished the executable is `target/release/cryptex`.
 1. For \*nix users `cp target/release/cryptex /usr/local/bin && chmod +x /usr/local/bin/cryptex`.
 1. For Windows users copy `target/release/cryptex.exe` to a folder and add that folder to your `%PATH` variable.
+
+For Nitrokey (or any FIDO2 key) support build with `--features nitrokey`; on Linux this needs
+`libudev-dev` and read access to the token's `/dev/hidraw*` node (a udev rule, as for any FIDO2
+key).
 
 For YubiHSM support, install [libusb](https://libusb.info/) first, then build with:
 

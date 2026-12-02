@@ -46,9 +46,10 @@ jobs:
       - run: cargo clippy --features=serde -- -D warnings
       - run: cargo clippy --no-default-features --features=file -- -D warnings
       - run: cargo clippy --no-default-features --features "linux-secret-service,file" -- -D warnings
-      - name: Install native dependencies for encrypted-vfs and YubiHSM
-        run: sudo apt-get install -y libclang-dev libusb-1.0-0-dev
+      - name: Install native dependencies for encrypted-vfs, YubiHSM and Nitrokey
+        run: sudo apt-get install -y libclang-dev libusb-1.0-0-dev libudev-dev
       - run: cargo clippy --no-default-features --features encrypted-vfs -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features nitrokey -- -D warnings
       - run: cargo clippy --all-targets --features "file,serde,encrypted-vfs,memory,turso,turso-encrypted-io,yubihsm-usb,yubihsm-http" -- -D warnings
       - run: cargo clippy --all-targets --no-default-features --features "file,encrypted-vfs,memory,turso,turso-encrypted-io,fips" -- -D warnings
 
@@ -63,6 +64,7 @@ jobs:
       - run: cargo clippy --no-default-features --features macos-keychain -- -D warnings
       - run: cargo clippy --no-default-features --features file -- -D warnings
       - run: cargo clippy --no-default-features --features "macos-keychain,file" -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features nitrokey -- -D warnings
       - name: Install LLVM and set LIBCLANG_PATH for encrypted-vfs
         run: |
           brew install llvm
@@ -85,6 +87,7 @@ jobs:
       - run: cargo clippy --no-default-features --features windows-credentials -- -D warnings
       - run: cargo clippy --no-default-features --features file -- -D warnings
       - run: cargo clippy --no-default-features --features "windows-credentials,file" -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features nitrokey -- -D warnings
       - run: cargo clippy --no-default-features --features encrypted-vfs -- -D warnings
       - run: cargo clippy --no-default-features --features "encrypted-vfs,fips" -- -D warnings
 
@@ -165,6 +168,9 @@ jobs:
       - run: cargo doc --no-default-features --features encrypted-vfs
       - run: cargo doc --no-deps --features "file,serde,encrypted-vfs,memory,turso,turso-encrypted-io,yubihsm-usb,yubihsm-http"
       - run: cargo doc --no-deps --no-default-features --features "file,encrypted-vfs,memory,turso,turso-encrypted-io,fips"
+      - name: Install libudev for Nitrokey
+        run: sudo apt-get install -y libudev-dev
+      - run: cargo doc --no-deps --no-default-features --features nitrokey
 
   doc-macos:
     runs-on: macos-latest
